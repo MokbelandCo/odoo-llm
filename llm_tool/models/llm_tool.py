@@ -510,10 +510,10 @@ class LLMTool(models.Model):
                     "   description, active, auto_update,"
                     "   read_only_hint, idempotent_hint,"
                     "   destructive_hint, open_world_hint,"
-                    "   input_schema,"
+                    "   input_schema, always_include,"
                     "   create_date, write_date, create_uid, write_uid)"
                     " VALUES (%s, 'function', %s, %s, %s, %s, true,"
-                    "         %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    "         %s, %s, %s, %s, %s, 'no', %s, %s, %s, %s)",
                     [
                         values["name"],
                         values["decorator_model"],
