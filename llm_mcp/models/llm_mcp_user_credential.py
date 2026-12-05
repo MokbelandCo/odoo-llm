@@ -22,6 +22,9 @@ TOKEN_VAULT_GROUP = "llm_mcp.group_llm_mcp_token_vault"
 EXPIRY_SKEW = timedelta(seconds=30)
 # Refresh-token errors that mean the grant is gone and the user must reconnect.
 GRANT_GONE_ERRORS = {"invalid_grant", "invalid_client", "unauthorized_client"}
+ISOLATED_ATTEMPTS = 3
+# Longer than one token request, so a waiting worker outlasts the refresher.
+ISOLATED_LOCK_TIMEOUT = 45
 
 
 class LLMMCPUserCredential(models.Model):
@@ -243,24 +246,49 @@ class LLMMCPUserCredential(models.Model):
 
         Token refreshes rotate refresh tokens: losing the new one to a later
         rollback of the caller's transaction would disconnect the user. When
-        the caller's own transaction already holds the row (it just stored the
-        grant), a second connection would wait on it forever, so after a short
-        lock timeout ``func`` runs in a savepoint of the caller instead. Tests
-        share one transaction and always use the savepoint.
+        the caller's own transaction wrote the row (it just stored the grant),
+        a second connection would wait on that row forever, so ``func`` runs
+        in a savepoint of the caller instead. Tests share one transaction and
+        always use the savepoint.
+
+        Under REPEATABLE READ, a worker that waited on ``FOR UPDATE`` while
+        another one committed a refresh gets a serialization failure. It is
+        retried in a new transaction, whose snapshot sees the new token.
         """
-        if not odoo_module.current_test:
+        written_here = set(self.ids) & self._written_in_transaction(self.env.cr)
+        if odoo_module.current_test or written_here:
+            with self.env.cr.savepoint():
+                return func(self.env)
+        for attempt in range(1, ISOLATED_ATTEMPTS + 1):
             try:
                 with self.env.registry.cursor() as cr:
-                    cr.execute("SET LOCAL lock_timeout = '5s'")
+                    cr.execute(f"SET LOCAL lock_timeout = '{ISOLATED_LOCK_TIMEOUT}s'")
                     return func(self.env(cr=cr))
-            except psycopg2.errors.LockNotAvailable:
+            except psycopg2.errors.SerializationFailure:
+                if attempt == ISOLATED_ATTEMPTS:
+                    raise
                 _logger.info(
-                    "MCP credential %s is locked by the current transaction; "
-                    "updating it in place.",
-                    self.ids,
+                    "MCP credential %s changed concurrently; retrying.", self.ids
                 )
-        with self.env.cr.savepoint():
-            return func(self.env)
+            except psycopg2.errors.LockNotAvailable as exc:
+                raise MCPAuthError(
+                    _("Your MCP connection is busy refreshing. Try again in a moment.")
+                ) from exc
+
+    @staticmethod
+    def _written_in_transaction(cr):
+        """Credential ids this transaction created or wrote (not committed yet)."""
+        return cr.precommit.data.setdefault("llm_mcp.written_credential_ids", set())
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        records = super().create(vals_list)
+        self._written_in_transaction(self.env.cr).update(records.ids)
+        return records
+
+    def write(self, vals):
+        self._written_in_transaction(self.env.cr).update(self.ids)
+        return super().write(vals)
 
     def _get_access_token(self, force_refresh=False):
         """Plain access token for this grant (private). Raises MCPAuthError."""
