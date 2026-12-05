@@ -1,4 +1,6 @@
-from odoo import http
+from markupsafe import Markup
+
+from odoo import _, http
 from odoo.http import request
 
 
@@ -11,19 +13,25 @@ class LLMMCPClientOAuthController(http.Controller):
         csrf=False,
     )
     def oauth_callback(self, **kwargs):
-        error = kwargs.get("error")
-        if error:
-            return request.redirect("/web#action=llm_mcp.action_llm_mcp_server")
-        state = kwargs.get("state")
-        code = kwargs.get("code")
-        if not state or not code:
-            return request.not_found()
-        server = request.env["llm.mcp.server"].search(
-            [("oauth_state", "=", state)], limit=1
-        )
-        if not server:
-            return request.not_found()
-        server.complete_oauth_authorization(code)
-        return request.redirect(
-            f"/web#id={server.id}&model=llm.mcp.server&view_type=form"
+        result = request.env["llm.mcp.server"]._oauth_callback(kwargs, request.session)
+        if result["status"] == "connected":
+            return request.redirect(result["redirect"])
+        body = Markup(
+            "<!DOCTYPE html><html><head><meta charset='utf-8'/>"
+            "<title>%(title)s</title></head><body style='font-family:sans-serif;"
+            "max-width:40em;margin:4em auto'><h1>%(title)s</h1><p>%(message)s</p>"
+            "<p><a href='%(link)s'>%(back)s</a></p></body></html>"
+        ) % {
+            "title": _("MCP connection not completed"),
+            "message": result["message"],
+            "link": result["redirect"],
+            "back": _("Back to Odoo"),
+        }
+        return request.make_response(
+            body,
+            headers=[
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Cache-Control", "no-store"),
+            ],
+            status=400,
         )

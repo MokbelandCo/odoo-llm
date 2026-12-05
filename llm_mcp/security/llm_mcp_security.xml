@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<odoo>
+    <!--
+    Owner group of encrypted token columns. It has no members and must never
+    get any: ORM reads, exports and RPC then drop those fields for every user,
+    administrators included. Server code reads them with sudo() only.
+    -->
+    <record id="group_llm_mcp_token_vault" model="res.groups">
+        <field name="name">LLM MCP token vault (internal, keep empty)</field>
+        <field name="category_id" ref="base.module_category_hidden" />
+    </record>
+
+    <data noupdate="1">
+        <record id="llm_mcp_user_credential_rule_own" model="ir.rule">
+            <field name="name">MCP credentials: own grant only</field>
+            <field name="model_id" ref="model_llm_mcp_user_credential" />
+            <field name="domain_force">[('user_id', '=', user.id)]</field>
+            <field name="groups" eval="[(4, ref('base.group_user'))]" />
+        </record>
+
+        <record id="llm_mcp_user_credential_rule_admin" model="ir.rule">
+            <field name="name">MCP credentials: administrators see status of all grants</field>
+            <field name="model_id" ref="model_llm_mcp_user_credential" />
+            <field name="domain_force">[(1, '=', 1)]</field>
+            <field name="groups" eval="[(4, ref('base.group_system'))]" />
+            <field name="perm_read" eval="True" />
+            <field name="perm_write" eval="False" />
+            <field name="perm_create" eval="False" />
+            <field name="perm_unlink" eval="True" />
+        </record>
+
+        <!--
+        Global rule (AND-ed with the llm_tool group rules): a tool imported
+        from a per-user MCP connection is visible only to users whose own
+        grant listed it, so assistants never offer another identity's tools.
+        -->
+        <record id="llm_tool_rule_mcp_per_user" model="ir.rule">
+            <field name="name">LLM Tools: per-user MCP tools only for granted users</field>
+            <field name="model_id" ref="llm_tool.model_llm_tool" />
+            <field name="global" eval="True" />
+            <field name="domain_force">[
+                '|', '|',
+                ('mcp_server_id', '=', False),
+                ('mcp_server_id.auth_scope', '!=', 'per_user'),
+                ('mcp_credential_ids.user_id', '=', user.id),
+            ]</field>
+        </record>
+    </data>
+</odoo>

@@ -219,7 +219,7 @@ class TestLLMMCPClient(TransactionCase):
                 "expires_in": 3600,
             }
         )
-        self.assertEqual(server.get_http_access_token(), "tok-1")
+        self.assertEqual(server._mcp_access_token(), "tok-1")
         self.assertEqual(server.oauth_refresh_token, "ref-1")
         self.assertTrue(server.oauth_token_expiry)
 

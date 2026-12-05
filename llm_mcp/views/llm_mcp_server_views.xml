@@ -8,6 +8,7 @@
             <tree>
                 <field name="name" />
                 <field name="transport" />
+                <field name="auth_scope" optional="show" />
                 <field name="is_connected" widget="boolean_toggle" />
                 <field name="is_active" widget="boolean_toggle" />
                 <field name="command" optional="show" />
@@ -28,27 +29,55 @@
             string="Start Server"
             type="object"
             class="oe_highlight"
-            invisible="is_connected"
+            invisible="is_connected or auth_scope == 'per_user'"
           />
                     <button
             name="stop_server"
             string="Stop Server"
             type="object"
-            invisible="not is_connected"
+            invisible="not is_connected or auth_scope == 'per_user'"
           />
                     <button
             name="list_tools"
             string="Refresh Tools"
             type="object"
             class="oe_highlight"
-            invisible="not is_connected"
+            invisible="not is_connected or auth_scope == 'per_user'"
           />
                     <button
             name="action_oauth_authorize"
-            string="Authorize"
+            string="Authorize Shared Identity"
             type="object"
             class="oe_highlight"
-            invisible="transport != 'http' or auth_type != 'oauth' or oauth_grant_type != 'authorization_code'"
+            groups="base.group_system"
+            invisible="auth_scope != 'shared' or transport != 'http' or auth_type != 'oauth' or oauth_grant_type != 'authorization_code'"
+          />
+                    <button
+            name="action_user_connect"
+            string="Connect My Account"
+            type="object"
+            class="oe_highlight"
+            invisible="auth_scope != 'per_user' or user_connection_state != 'not_connected'"
+          />
+                    <button
+            name="action_user_connect"
+            string="Reconnect My Account"
+            type="object"
+            class="oe_highlight"
+            invisible="auth_scope != 'per_user' or user_connection_state not in ('connected', 'expired', 'error')"
+          />
+                    <button
+            name="action_user_refresh_tools"
+            string="Refresh My Tools"
+            type="object"
+            invisible="auth_scope != 'per_user' or user_connection_state != 'connected'"
+          />
+                    <button
+            name="action_user_disconnect"
+            string="Disconnect My Account"
+            type="object"
+            confirm="Revoke your own grant for this MCP connection? Other users stay connected."
+            invisible="auth_scope != 'per_user' or user_connection_state == 'not_connected'"
           />
                 </header>
                 <sheet>
@@ -61,9 +90,40 @@
               />
                         </h1>
                     </div>
+                    <div
+            class="alert alert-warning"
+            role="alert"
+            invisible="auth_scope != 'shared' or transport != 'http' or auth_type == 'none'"
+          >
+                        <strong>Shared identity:</strong> every Odoo user who can use
+                        these tools calls the remote server as the single account
+                        configured here, with that account's permissions. Use
+                        <em>Per user</em> when each person must act with their own
+                        remote account and access rights.
+                    </div>
+                    <div
+            class="alert alert-info"
+            role="status"
+            invisible="auth_scope != 'per_user' or user_connection_state not in ('expired', 'error', 'not_connected')"
+          >
+                        <field name="user_connection_error" readonly="1" invisible="not user_connection_error" />
+                        <span invisible="user_connection_state != 'not_connected'">
+                            Your Odoo user has not connected an account on this server.
+                            Click <strong>Connect My Account</strong>; there is no
+                            fallback to a shared credential.
+                        </span>
+                        <span invisible="user_connection_state == 'not_connected'">
+                            Click <strong>Reconnect My Account</strong> to authorize again.
+                        </span>
+                    </div>
                     <group>
                         <group string="Connection">
                             <field name="transport" />
+                            <field
+                name="auth_scope"
+                widget="radio"
+                invisible="transport != 'http'"
+              />
                             <field name="is_connected" readonly="1" />
                             <field name="is_active" />
                             <field
@@ -119,6 +179,32 @@
                 readonly="1"
                 invisible="auth_type != 'oauth'"
               />
+                            <field
+                name="oauth_client_registered"
+                readonly="1"
+                invisible="auth_type != 'oauth' or not oauth_client_registered"
+              />
+                            <field
+                name="tool_name_prefix"
+                placeholder="e.g. mh"
+              />
+                        </group>
+                        <group
+              string="My Connection"
+              invisible="auth_scope != 'per_user'"
+            >
+                            <field name="user_connection_state" readonly="1" />
+                            <field
+                name="user_connection_kind"
+                readonly="1"
+                invisible="not user_connection_kind"
+              />
+                            <field
+                name="user_connection_expiry"
+                readonly="1"
+                invisible="not user_connection_expiry"
+              />
+                            <field name="user_tool_count" readonly="1" />
                         </group>
                     </group>
                     <group
@@ -129,13 +215,38 @@
                         <field name="server_info" readonly="1" />
                     </group>
                     <notebook>
-                        <page string="Tools">
+                        <page string="Tools" invisible="auth_scope == 'per_user'">
                             <field name="tool_ids">
                                 <tree>
                                     <field name="name" />
                                     <field name="title" />
                                     <field name="description" />
                                     <field name="active" />
+                                </tree>
+                            </field>
+                        </page>
+                        <page
+              string="User Connections"
+              groups="base.group_system"
+              invisible="auth_scope != 'per_user'"
+            >
+                            <field name="credential_ids" readonly="1">
+                                <tree create="0" delete="0">
+                                    <field name="user_id" />
+                                    <field name="auth_kind" />
+                                    <field name="state" decoration-success="state == 'connected'" decoration-warning="state == 'expired'" decoration-danger="state == 'error'" widget="badge" />
+                                    <field name="token_expiry" />
+                                    <field name="granted_scope" optional="hide" />
+                                    <field name="tool_count" />
+                                    <field name="connected_on" optional="show" />
+                                    <field name="last_error" optional="show" />
+                                    <button
+                    name="action_disconnect"
+                    type="object"
+                    string="Revoke"
+                    icon="fa-ban"
+                    confirm="Revoke this user's grant? Only this user is disconnected."
+                  />
                                 </tree>
                             </field>
                         </page>
@@ -160,6 +271,11 @@
           string="Active Servers"
           name="active"
           domain="[('is_active', '=', True)]"
+        />
+                <filter
+          string="Per User"
+          name="per_user"
+          domain="[('auth_scope', '=', 'per_user')]"
         />
                 <filter
           string="Connected"
@@ -192,6 +308,158 @@
                 Protocol servers over stdio or streamable HTTP, including
                 OAuth 2.1. This is the inverse of the MCP Server module.
             </p>
+        </field>
+    </record>
+
+    <!-- Per-user: what each user sees about their own connections -->
+    <record id="view_llm_mcp_server_user_tree" model="ir.ui.view">
+        <field name="name">llm.mcp.server.user.tree</field>
+        <field name="model">llm.mcp.server</field>
+        <field name="priority">50</field>
+        <field name="arch" type="xml">
+            <tree create="0" delete="0" edit="0">
+                <field name="name" />
+                <field name="url" />
+                <field
+          name="user_connection_state"
+          widget="badge"
+          decoration-success="user_connection_state == 'connected'"
+          decoration-warning="user_connection_state == 'expired'"
+          decoration-danger="user_connection_state == 'error'"
+        />
+                <field name="user_connection_expiry" optional="show" />
+                <field name="user_tool_count" />
+            </tree>
+        </field>
+    </record>
+
+    <record id="view_llm_mcp_server_user_form" model="ir.ui.view">
+        <field name="name">llm.mcp.server.user.form</field>
+        <field name="model">llm.mcp.server</field>
+        <field name="priority">50</field>
+        <field name="arch" type="xml">
+            <form string="My MCP Connection" create="0" delete="0" edit="0">
+                <header>
+                    <button
+            name="action_user_connect"
+            string="Connect My Account"
+            type="object"
+            class="oe_highlight"
+            invisible="user_connection_state != 'not_connected'"
+          />
+                    <button
+            name="action_user_connect"
+            string="Reconnect My Account"
+            type="object"
+            class="oe_highlight"
+            invisible="user_connection_state not in ('connected', 'expired', 'error')"
+          />
+                    <button
+            name="action_user_refresh_tools"
+            string="Refresh My Tools"
+            type="object"
+            invisible="user_connection_state != 'connected'"
+          />
+                    <button
+            name="action_user_disconnect"
+            string="Disconnect My Account"
+            type="object"
+            confirm="Revoke your own grant for this MCP connection? Other users stay connected."
+            invisible="user_connection_state == 'not_connected'"
+          />
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <h1><field name="name" readonly="1" /></h1>
+                    </div>
+                    <div
+            class="alert alert-info"
+            role="status"
+            invisible="user_connection_state == 'connected'"
+          >
+                        <field name="user_connection_error" readonly="1" invisible="not user_connection_error" />
+                        <span invisible="user_connection_state != 'not_connected'">
+                            Connect your own account to use this server's tools in AI
+                            chats. Calls are made with your account's permissions on
+                            the remote system.
+                        </span>
+                        <span invisible="user_connection_state == 'not_connected'">
+                            Click <strong>Reconnect My Account</strong> to authorize again.
+                        </span>
+                    </div>
+                    <group>
+                        <group>
+                            <field name="url" readonly="1" />
+                            <field name="auth_type" readonly="1" />
+                            <field name="auth_scope" invisible="1" />
+                        </group>
+                        <group>
+                            <field name="user_connection_state" readonly="1" />
+                            <field
+                name="user_connection_kind"
+                readonly="1"
+                invisible="not user_connection_kind"
+              />
+                            <field
+                name="user_connection_expiry"
+                readonly="1"
+                invisible="not user_connection_expiry"
+              />
+                            <field name="user_tool_count" readonly="1" />
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_llm_mcp_user_connections" model="ir.actions.act_window">
+        <field name="name">My MCP Connections</field>
+        <field name="res_model">llm.mcp.server</field>
+        <field name="view_mode">tree,form</field>
+        <field name="domain">[('auth_scope', '=', 'per_user'), ('is_active', '=', True)]</field>
+        <field
+      name="view_ids"
+      eval="[(5, 0, 0),
+                (0, 0, {'view_mode': 'tree', 'view_id': ref('view_llm_mcp_server_user_tree')}),
+                (0, 0, {'view_mode': 'form', 'view_id': ref('view_llm_mcp_server_user_form')})]"
+    />
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                No per-user MCP connection is configured
+            </p>
+            <p>
+                When an administrator sets an MCP client to <em>Per user</em>,
+                it appears here so you can connect your own account.
+            </p>
+        </field>
+    </record>
+
+    <record id="view_llm_mcp_user_bearer_wizard_form" model="ir.ui.view">
+        <field name="name">llm.mcp.user.bearer.wizard.form</field>
+        <field name="model">llm.mcp.user.bearer.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Connect With a Personal Token">
+                <p>
+                    Paste a token issued to <strong>your own</strong> account on the
+                    remote system. It is stored encrypted, is never shown again, and
+                    is used only for your chats. Never paste a shared, service or
+                    administrator key.
+                </p>
+                <group>
+                    <field name="server_id" />
+                    <field name="token" password="True" required="1" />
+                </group>
+                <footer>
+                    <button
+            name="action_connect"
+            string="Connect"
+            type="object"
+            class="oe_highlight"
+          />
+                    <button string="Cancel" special="cancel" />
+                </footer>
+            </form>
         </field>
     </record>
 </odoo>
