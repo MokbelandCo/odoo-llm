@@ -220,8 +220,9 @@ class TestLLMMCPPerUser(TransactionCase):
         self._connect(self.user_a, "mgmt_a")
         self._connect(self.user_b, "mgmt_b")
         Cred = self.env["llm.mcp.user.credential"]
-        self.assertEqual(Cred.with_user(self.user_a).search([]).user_id, self.user_a)
-        self.assertEqual(len(Cred.with_user(self.admin).search([])), 2)
+        on_server = [("server_id", "=", self.server.id)]
+        self.assertEqual(Cred.with_user(self.user_a).search(on_server).user_id, self.user_a)
+        self.assertEqual(len(Cred.with_user(self.admin).search(on_server)), 2)
         with self.assertRaises(AccessError):
             self._cred(self.user_b).with_user(self.user_a).action_disconnect()
 

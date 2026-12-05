@@ -251,9 +251,10 @@ class LLMMCPUserCredential(models.Model):
         in a savepoint of the caller instead. Tests share one transaction and
         always use the savepoint.
 
-        Under REPEATABLE READ, a worker that waited on ``FOR UPDATE`` while
-        another one committed a refresh gets a serialization failure. It is
-        retried in a new transaction, whose snapshot sees the new token.
+        The separate transaction is READ COMMITTED, so a worker that waited
+        on ``FOR UPDATE`` while another one committed a refresh reads the new
+        token instead of failing. A serialization failure is still retried in
+        a new transaction.
         """
         written_here = set(self.ids) & self._written_in_transaction(self.env.cr)
         if odoo_module.current_test or written_here:
@@ -262,6 +263,7 @@ class LLMMCPUserCredential(models.Model):
         for attempt in range(1, ISOLATED_ATTEMPTS + 1):
             try:
                 with self.env.registry.cursor() as cr:
+                    cr.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     cr.execute(f"SET LOCAL lock_timeout = '{ISOLATED_LOCK_TIMEOUT}s'")
                     return func(self.env(cr=cr))
             except psycopg2.errors.SerializationFailure:
