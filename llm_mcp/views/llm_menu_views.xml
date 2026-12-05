@@ -7,4 +7,12 @@
         action="action_llm_mcp_server"
         sequence="48"
     />
+    <menuitem
+        id="menu_llm_mcp_user_connections"
+        name="My MCP Connections"
+        parent="llm.menu_llm_root"
+        action="action_llm_mcp_user_connections"
+        groups="base.group_user"
+        sequence="90"
+    />
 </odoo>

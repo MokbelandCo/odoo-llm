@@ -13,6 +13,23 @@ class LLMTool(models.Model):
         ondelete="cascade",
         help="External MCP server that provides this tool when implementation is MCP Client.",
     )
+    mcp_remote_name = fields.Char(
+        string="Remote Tool Name",
+        index=True,
+        readonly=True,
+        help="Tool name on the MCP server. The Odoo name can differ because tool "
+        "names are unique in Odoo.",
+    )
+    mcp_credential_ids = fields.Many2many(
+        "llm.mcp.user.credential",
+        "llm_mcp_credential_tool_rel",
+        "tool_id",
+        "credential_id",
+        string="Per-User Grants",
+        readonly=True,
+        groups="base.group_system",
+        help="Per-user connections whose external account listed this tool.",
+    )
 
     @api.model
     def _get_available_implementations(self):
@@ -42,7 +59,9 @@ class LLMTool(models.Model):
             raise UserError(f"MCP server '{self.mcp_server_id.name}' is not active")
 
         try:
-            result = self.mcp_server_id.execute_tool(self.name, parameters)
+            result = self.mcp_server_id.execute_tool(
+                self.mcp_remote_name or self.name, parameters
+            )
 
             if result and isinstance(result, dict) and "error" in result:
                 error_message = result["error"]
@@ -53,7 +72,7 @@ class LLMTool(models.Model):
             if not isinstance(e, UserError):
                 raise UserError(
                     f"Error executing tool '{self.name}' on MCP server "
-                    f"'{self.mcp_server_id.name}': {str(e)}"
+                    f"'{self.mcp_server_id.name}': {e!s}"
                 ) from e
             raise
 

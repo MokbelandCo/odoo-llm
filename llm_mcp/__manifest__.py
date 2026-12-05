@@ -1,6 +1,6 @@
 {
     "name": "LLM MCP Client",
-    "version": "17.0.1.1.0",
+    "version": "17.0.1.2.0",
     "category": "Technical",
     "summary": "MCP client that imports tools from external Model Context Protocol servers",
     "description": """
@@ -13,6 +13,8 @@
         Core Features:
         • Connect to external MCP servers over stdio or streamable HTTP
         • OAuth 2.1 (RFC 9728 discovery, PKCE, client credentials) or static Bearer tokens
+        • Shared or per-user connection identity: per-user grants are encrypted,
+          bound to the user who starts the chat, and never fall back to a shared token
         • Auto-discover and register tools exposed by those servers
         • Execute MCP tools from in-Odoo LLM conversations
         • Management UI for MCP server connections under LLM Configuration
@@ -20,11 +22,12 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "license": "LGPL-3",
-    "depends": ["base", "mail", "llm", "llm_tool"],
+    "depends": ["base", "mail", "llm", "llm_tool", "llm_thread"],
     "external_dependencies": {
         "python": ["requests"],
     },
     "data": [
+        "security/llm_mcp_security.xml",
         "security/ir.model.access.csv",
         "views/llm_mcp_server_views.xml",
         "views/llm_tool_views.xml",
