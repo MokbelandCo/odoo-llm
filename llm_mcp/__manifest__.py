@@ -1,6 +1,6 @@
 {
     "name": "LLM MCP Client",
-    "version": "17.0.1.2.0",
+    "version": "17.0.1.2.1",
     "category": "Technical",
     "summary": "MCP client that imports tools from external Model Context Protocol servers",
     "description": """
