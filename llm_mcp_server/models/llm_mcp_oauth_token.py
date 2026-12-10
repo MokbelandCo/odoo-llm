@@ -77,9 +77,65 @@ class LLMMCPOauthToken(models.Model):
         self.ensure_one()
         if self.revoked or is_expired(self.expires):
             return False
+        if not self.client_id or not self.client_id.active:
+            return False
         if resource and not resource_uris_match(self.resource, resource):
             return False
         return True
+
+    def is_refresh_valid(self, resource=None):
+        self.ensure_one()
+        if self.revoked or is_expired(self.refresh_expires):
+            return False
+        if not self.client_id or not self.client_id.active:
+            return False
+        if not self.user_id or not self.user_id.active:
+            return False
+        if resource and not resource_uris_match(self.resource, resource):
+            return False
+        return True
+
+    def _is_access_allowed(self, config):
+        """Extension hook for downstream policy enforcement on bearer access."""
+        self.ensure_one()
+        return True
+
+    def _is_refresh_allowed(self, config):
+        """Extension hook for downstream policy enforcement on refresh."""
+        self.ensure_one()
+        return True
+
+    def _prepare_rotated_token_values(self):
+        """Extra field values to preserve when rotating a refresh token."""
+        self.ensure_one()
+        return {}
+
+    def _rotate_refresh_token(self, client, resource):
+        """Atomically revoke this refresh token and issue a replacement.
+
+        Locks the token row first so concurrent refresh or revoke calls cannot
+        both succeed with the same refresh token.
+        """
+        self.ensure_one()
+        self.env.cr.execute(
+            "SELECT id FROM llm_mcp_oauth_token WHERE id = %s FOR UPDATE",
+            (self.id,),
+        )
+        self.invalidate_recordset(["revoked", "refresh_expires"])
+        if not self.is_refresh_valid(resource):
+            return self.browse()
+        extra_values = self._prepare_rotated_token_values()
+        self.revoke()
+        new_token_record = self.issue(
+            client,
+            self.user_id,
+            resource,
+            self.scope,
+            with_refresh=True,
+        )
+        if extra_values:
+            new_token_record.sudo().write(extra_values)
+        return new_token_record
 
     def token_response(self):
         self.ensure_one()

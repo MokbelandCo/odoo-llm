@@ -528,3 +528,117 @@ class TestMcpOauthHttp(HttpCase):
         location = consent.headers.get("Location", "")
         self.assertTrue(location.startswith(redirect_uri), location)
         self.assertTrue(parse_qs(urlparse(location).query).get("code"))
+
+    def test_refresh_rejects_cross_resource_and_inactive_user_or_client(self):
+        config = self.env["llm.mcp.server.config"].sudo().get_active_config()
+        other_config = self.env["llm.mcp.server.config"].sudo().create(
+            {
+                "name": "Secondary MCP",
+                "endpoint_path": "/mcp/secondary",
+                "latest_protocol_version": config.latest_protocol_version,
+                "supported_protocol_versions": config.supported_protocol_versions,
+                "oauth_enabled": True,
+                "allow_api_key": False,
+                "authentication_policy": "protected",
+            }
+        )
+        target_user = self.env["res.users"].sudo().create(
+            {
+                "name": "OAuth Refresh User",
+                "login": "oauth_refresh_test_user",
+            }
+        )
+        client = self.env["llm.mcp.oauth.client"].sudo().create(
+            {
+                "name": "Refresh Only Client",
+                "redirect_uris": [],
+                "grant_types": ["refresh_token"],
+                "response_types": [],
+                "token_endpoint_auth_method": "none",
+            }
+        )
+        resource_a = canonical_resource_uri(config.get_mcp_server_url())
+        resource_b = canonical_resource_uri(other_config.get_mcp_server_url())
+        token = self.env["llm.mcp.oauth.token"].issue(
+            client, target_user, resource_a, "mcp:tools", with_refresh=True
+        )
+
+        # Cross-resource refresh against another active MCP config must fail with invalid_target.
+        cross = self.url_open(
+            "/mcp/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token.refresh_token,
+                "client_id": client.client_id,
+                "resource": resource_b,
+            },
+        )
+        self.assertEqual(cross.status_code, 400, cross.text)
+        self.assertEqual(cross.json().get("error"), "invalid_target")
+
+        # Unknown resource must also fail with 400 invalid_target (not 500).
+        unknown = self.url_open(
+            "/mcp/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token.refresh_token,
+                "client_id": client.client_id,
+                "resource": f"{config.get_base_url()}/mcp/does-not-exist",
+            },
+        )
+        self.assertEqual(unknown.status_code, 400, unknown.text)
+        self.assertEqual(unknown.json().get("error"), "invalid_target")
+
+        # Deactivating the user must block refresh with 400 invalid_grant.
+        target_user.write({"active": False})
+        inactive_resp = self.url_open(
+            "/mcp/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token.refresh_token,
+                "client_id": client.client_id,
+                "resource": resource_a,
+            },
+        )
+        self.assertEqual(inactive_resp.status_code, 400, inactive_resp.text)
+        self.assertEqual(inactive_resp.json().get("error"), "invalid_grant")
+
+        # Re-activating user & issuing new token, then disabling client revokes token and fails 401.
+        target_user.write({"active": True})
+        token2 = self.env["llm.mcp.oauth.token"].issue(
+            client, target_user, resource_a, "mcp:tools", with_refresh=True
+        )
+        client.write({"active": False})
+        token2.invalidate_recordset()
+        self.assertTrue(token2.revoked)
+        disabled_client_resp = self.url_open(
+            "/mcp/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token2.refresh_token,
+                "client_id": client.client_id,
+                "resource": resource_a,
+            },
+        )
+        self.assertEqual(disabled_client_resp.status_code, 401, disabled_client_resp.text)
+        self.assertEqual(disabled_client_resp.json().get("error"), "invalid_client")
+
+    def test_non_interactive_client_rejected_on_authorize(self):
+        self.authenticate("admin", "admin")
+        _verifier, challenge = _pkce_pair()
+        client = self.env["llm.mcp.oauth.client"].sudo().create(
+            {
+                "name": "Managed Refresh Only",
+                "redirect_uris": [],
+                "grant_types": ["refresh_token"],
+                "response_types": [],
+                "token_endpoint_auth_method": "none",
+            }
+        )
+        params = self._authorize_params(
+            client, challenge, redirect_uri="http://127.0.0.1:9/callback"
+        )
+        page = self.url_open("/mcp/oauth/authorize?" + urlencode(params))
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"Unauthorized client", page.content)
+        self.assertNotIn(b"<form", page.content)
