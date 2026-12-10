@@ -4,7 +4,7 @@ import logging
 from typing import Optional
 
 from odoo import _, models
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 
 from odoo.addons.llm_tool.decorators import llm_tool
 
@@ -144,6 +144,7 @@ class WebsiteToolRedirect(models.Model):
         url_to: Optional[str] = None,
         redirect_type: Optional[str] = None,
         active: Optional[bool] = None,
+        website: Optional[str] = None,
     ) -> dict:
         """Update a redirect rule
 
@@ -157,6 +158,7 @@ class WebsiteToolRedirect(models.Model):
             redirect_type: New type: "permanent", "temporary", "rewrite",
                 or "not_found"
             active: Enable or disable the redirect rule
+            website: Optional website name or ID to enforce exact ownership
 
         Returns:
             Dictionary with updated redirect details
@@ -166,6 +168,13 @@ class WebsiteToolRedirect(models.Model):
         redir = self.env["website.rewrite"].browse(redirect_id).exists()
         if not redir:
             raise UserError(_("Redirect with ID %s not found") % redirect_id)
+        if website is not None:
+            ws = self._resolve_website(website)
+            if redir.website_id != ws:
+                raise AccessError(
+                    _("Redirect %s does not belong to website %s.")
+                    % (redirect_id, ws.id)
+                )
 
         vals = {}
         if name is not None:
@@ -207,6 +216,7 @@ class WebsiteToolRedirect(models.Model):
     def website_delete_redirect(
         self,
         redirect_id: int,
+        website: Optional[str] = None,
     ) -> dict:
         """Delete a redirect rule
 
@@ -214,6 +224,7 @@ class WebsiteToolRedirect(models.Model):
 
         Args:
             redirect_id: ID of the redirect rule to delete
+            website: Optional website name or ID to enforce exact ownership
 
         Returns:
             Dictionary with deletion result
@@ -221,6 +232,13 @@ class WebsiteToolRedirect(models.Model):
         redir = self.env["website.rewrite"].browse(redirect_id).exists()
         if not redir:
             raise UserError(_("Redirect with ID %s not found") % redirect_id)
+        if website is not None:
+            ws = self._resolve_website(website)
+            if redir.website_id != ws:
+                raise AccessError(
+                    _("Redirect %s does not belong to website %s.")
+                    % (redirect_id, ws.id)
+                )
 
         redir_name = redir.name
         redir.unlink()
