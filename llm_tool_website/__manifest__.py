@@ -1,9 +1,9 @@
 {
     "name": "LLM Tool Website",
-    "version": "19.0.1.0.0",
+    "version": "19.0.1.1.0",
     "category": "Productivity/LLM",
-    "summary": "31 AI-powered website tools: pages, content, media, menus, "
-    "SEO, redirects, visitor analytics, and configuration",
+    "summary": "37 AI-powered website tools: pages, content, QWeb views, frontend JS/SCSS/CSS assets, "
+    "media, menus, SEO, redirects, visitor analytics, and configuration",
     "description": """
         LLM Tool Website - AI-Powered Website Management for Odoo
 

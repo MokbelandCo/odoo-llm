@@ -2,3 +2,13 @@ id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
 access_llm_website_tools,llm.website.tools,llm_tool.model_llm_tool,website.group_website_designer,1,0,0,0
 access_website_tool_media,website.tool.media,model_website_tool_media,website.group_website_designer,1,0,0,0
 access_website_tool_content,website.tool.content,model_website_tool_content,website.group_website_designer,1,0,0,0
+access_website_tool_config,website.tool.config,model_website_tool_config,website.group_website_designer,1,0,0,0
+access_website_tool_page,website.tool.page,model_website_tool_page,website.group_website_designer,1,0,0,0
+access_website_tool_menu,website.tool.menu,model_website_tool_menu,website.group_website_designer,1,0,0,0
+access_website_tool_seo,website.tool.seo,model_website_tool_seo,website.group_website_designer,1,0,0,0
+access_website_tool_redirect,website.tool.redirect,model_website_tool_redirect,website.group_website_designer,1,0,0,0
+access_website_tool_visitor,website.tool.visitor,model_website_tool_visitor,website.group_website_designer,1,0,0,0
+access_website_tool_code_view,website.tool.code.view,model_website_tool_code_view,website.group_website_designer,1,0,0,0
+access_website_tool_code_asset,website.tool.code.asset,model_website_tool_code_asset,website.group_website_designer,1,0,0,0
+access_website_tool_code_audit_designer,website.tool.code.audit.designer,model_website_tool_code_audit,website.group_website_designer,1,0,1,0
+access_website_tool_code_audit_system,website.tool.code.audit.system,model_website_tool_code_audit,base.group_system,1,0,1,0

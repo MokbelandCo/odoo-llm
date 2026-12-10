@@ -97,18 +97,25 @@ class WebsiteToolSeo(models.Model):
         if not vals:
             raise UserError(_("No SEO fields to update"))
 
-        view.write(vals)
+        ws_ctx = self._website_context(ws)
+        view.with_context(**ws_ctx).write(vals)
+        effective_page = (
+            self._resolve_page(page_rec.url, ws)
+            if not page_rec.website_id
+            else page_rec
+        )
+        effective_view = effective_page.view_id
 
         return {
-            "page_id": page_rec.id,
-            "page_name": page_rec.name,
-            "page_url": page_rec.url,
-            "meta_title": view.website_meta_title or "",
-            "meta_description": view.website_meta_description or "",
-            "meta_keywords": view.website_meta_keywords or "",
-            "seo_name": view.seo_name or "",
-            "is_seo_optimized": view.is_seo_optimized,
-            "message": f"SEO metadata updated for '{page_rec.name}'",
+            "page_id": effective_page.id,
+            "page_name": effective_page.name,
+            "page_url": effective_page.url,
+            "meta_title": effective_view.website_meta_title or "",
+            "meta_description": effective_view.website_meta_description or "",
+            "meta_keywords": effective_view.website_meta_keywords or "",
+            "seo_name": effective_view.seo_name or "",
+            "is_seo_optimized": effective_view.is_seo_optimized,
+            "message": f"SEO metadata updated for '{effective_page.name}'",
         }
 
     @llm_tool(read_only_hint=True, idempotent_hint=True)
@@ -130,7 +137,7 @@ class WebsiteToolSeo(models.Model):
             Dictionary with pages needing SEO attention
         """
         ws = self._resolve_website(website)
-        domain = ws.website_domain() + [("is_published", "=", True)]
+        domain = list(ws.website_domain()) + [("is_published", "=", True)]
         pages = self.env["website.page"].search(domain, order="url")
 
         issues = []
