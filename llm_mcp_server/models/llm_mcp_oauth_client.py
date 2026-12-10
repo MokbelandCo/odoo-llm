@@ -97,6 +97,28 @@ class LLMMCPOauthClient(models.Model):
         self.ensure_one()
         return grant_type in (self.grant_types or [])
 
+    def write(self, vals):
+        res = super().write(vals)
+        if vals.get("active") is False:
+            tokens = (
+                self.env["llm.mcp.oauth.token"]
+                .sudo()
+                .search([("client_id", "in", self.ids), ("revoked", "=", False)])
+            )
+            if tokens:
+                tokens.revoke()
+        return res
+
+    def unlink(self):
+        tokens = (
+            self.env["llm.mcp.oauth.token"]
+            .sudo()
+            .search([("client_id", "in", self.ids), ("revoked", "=", False)])
+        )
+        if tokens:
+            tokens.revoke()
+        return super().unlink()
+
     def registration_payload(self, client_secret=None):
         self.ensure_one()
         payload = {
