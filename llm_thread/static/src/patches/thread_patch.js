@@ -111,23 +111,19 @@ patch(Thread.prototype, {
   },
 
   /**
-   * Override isSquashed to prevent squashing messages with different LLM roles
-   * This ensures user, assistant, and tool messages appear in separate bubbles
+   * Override isSquashed to prevent squashing messages with different LLM roles.
+   * For matching roles, apply standard Odoo grouping (author, timing, etc.).
    * @param {Object} msg - Current message
    * @param {Object} prevMsg - Previous message
    * @returns {Boolean} Whether messages should be squashed together
    */
   isSquashed(msg, prevMsg) {
-    // For LLM threads, don't squash messages with different roles
-    if (this.isLLMThread && prevMsg && msg.llm_role && prevMsg.llm_role) {
-      if (msg.llm_role === prevMsg.llm_role) {
-        // Different LLM roles should not be squashed
-        return true;
+    if (this.isLLMThread && prevMsg && (msg.llm_role || prevMsg.llm_role)) {
+      if (msg.llm_role !== prevMsg.llm_role) {
+        return false;
       }
-      return false;
     }
 
-    // Use original squashing logic for everything else
     return super.isSquashed(msg, prevMsg);
   },
 });
