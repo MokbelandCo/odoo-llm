@@ -10,12 +10,21 @@ import { registry } from "@web/core/registry";
  * Provides LLM-specific functionality without breaking mail components
  */
 export const llmStoreService = {
-  dependencies: ["orm", "mail.store", "mail.thread", "mail.messaging", "notification", "company"],
+  dependencies: [
+    "orm",
+    "bus_service",
+    "mail.store",
+    "mail.thread",
+    "mail.messaging",
+    "notification",
+    "company",
+  ],
 
   start(
     env,
     {
       orm,
+      bus_service,
       "mail.store": mailStore,
       "mail.thread": threadService,
       "mail.messaging": messaging,
@@ -612,6 +621,25 @@ export const llmStoreService = {
         }
       },
 
+      handleTitleUpdate(payload) {
+        if (!payload || !payload.thread_id || typeof payload.name !== "string") {
+          return false;
+        }
+        const name = payload.name.trim();
+        if (!name) {
+          return false;
+        }
+        const thread = mailStore.Thread.get({
+          model: "llm.thread",
+          id: payload.thread_id,
+        });
+        if (!thread) {
+          return false;
+        }
+        thread.name = name;
+        return true;
+      },
+
       // Cleanup
       destroy() {
         // Close all event sources
@@ -620,6 +648,11 @@ export const llmStoreService = {
         this.streamingThreads.clear();
       },
     });
+
+    bus_service.subscribe("llm_thread/title_updated", (payload) => {
+      llmStore.handleTitleUpdate(payload);
+    });
+    bus_service.start();
 
     messaging.isReady.then(() => {
       llmStore.initialize();

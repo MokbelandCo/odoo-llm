@@ -8,11 +8,14 @@ from markupsafe import Markup
 from psycopg2 import OperationalError
 
 from odoo import _, api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
+
+from odoo.addons.llm_tool.decorators import llm_tool
 
 _logger = logging.getLogger(__name__)
 
 CHAT_MODEL_USES = ("chat", "multimodal")
+TITLE_UPDATE_BUS_TYPE = "llm_thread/title_updated"
 
 
 class RelatedRecordProxy:
@@ -780,3 +783,102 @@ class LLMThread(models.Model):
             "llm.thread/delete",
             {"ids": unlink_ids},
         )
+
+    # ============================================================================
+    # LIVE TITLE UPDATES & ASSISTANT RENAME TOOL (MH-1647)
+    # ============================================================================
+
+    def write(self, vals):
+        old_names = {}
+        if "name" in vals:
+            old_names = {thread.id: thread.name for thread in self.sudo()}
+        res = super().write(vals)
+        if "name" in vals:
+            for thread in self:
+                new_name = thread.sudo().name
+                if new_name and new_name != old_names.get(thread.id):
+                    thread._llm_publish_title_update(new_name)
+        return res
+
+    def _llm_title_update_partners(self):
+        """Return active internal user partners authorized to receive live title updates."""
+        self.ensure_one()
+        owner = self.sudo().user_id
+        if owner and owner.active and not owner.share and owner.partner_id:
+            return owner.partner_id
+        return self.env["res.partner"]
+
+    def _llm_publish_title_update(self, new_name=None):
+        """Notify authorized clients via bus.bus when the persisted title changes.
+
+        Because bus.bus writes inside the current DB transaction and PostgreSQL
+        delivers NOTIFY only on commit, rejected or rolled-back writes never emit
+        a title update.
+        """
+        self.ensure_one()
+        title = new_name if new_name is not None else self.sudo().name
+        if not title:
+            return []
+        partners = self._llm_title_update_partners()
+        if not partners:
+            return []
+        payload = {
+            "thread_id": self.id,
+            "name": title,
+        }
+        notifications = [
+            (partner, TITLE_UPDATE_BUS_TYPE, payload) for partner in partners
+        ]
+        self.env["bus.bus"].sudo()._sendmany(notifications)
+        return partners.ids
+
+
+class LLMThreadRenameTool(models.AbstractModel):
+    _name = "llm.thread.rename.tool"
+    _description = "LLM Thread Rename Conversation Tool"
+
+    @llm_tool(
+        name="rename_current_thread",
+        description=(
+            "Rename the current AI conversation thread when the user asks to "
+            "change or set its title. Only renames the active conversation."
+        ),
+        read_only_hint=False,
+        idempotent_hint=True,
+        destructive_hint=False,
+        open_world_hint=False,
+    )
+    def rename_current_thread(self, name: str) -> dict:
+        """Rename the current AI conversation from trusted execution context."""
+        message = self.env.context.get("message")
+        if (
+            not isinstance(message, models.BaseModel)
+            or message._name != "mail.message"
+            or len(message) != 1
+            or not message.exists()
+            or message.model != "llm.thread"
+            or not message.res_id
+        ):
+            raise AccessError(
+                _("rename_current_thread can only run inside an active AI conversation.")
+            )
+        if self.env.user.share or self.env.context.get("llm_shared_external_turn"):
+            raise AccessError(
+                _("External participants cannot rename this conversation.")
+            )
+        cleaned = name.strip() if isinstance(name, str) else ""
+        if not cleaned:
+            raise UserError(_("Conversation title cannot be empty."))
+
+        thread = self.env["llm.thread"].browse(message.res_id).exists()
+        if not thread:
+            raise AccessError(
+                _("Current conversation was not found or is not accessible.")
+            )
+        # Normal ORM write path under the acting user's permissions (no sudo).
+        thread.check_access_rights("write")
+        thread.check_access_rule("write")
+        if thread.name == cleaned:
+            return {"renamed": False, "name": thread.name}
+        thread.write({"name": cleaned})
+        return {"renamed": True, "name": thread.name}
