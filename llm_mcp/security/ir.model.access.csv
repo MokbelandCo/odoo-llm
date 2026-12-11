@@ -2,6 +2,12 @@ id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
 access_llm_mcp_server_user,llm.mcp.server.user,model_llm_mcp_server,base.group_user,1,0,0,0
 access_llm_mcp_server_system,llm.mcp.server.system,model_llm_mcp_server,base.group_system,1,1,1,1
 access_llm_mcp_user_credential_user,llm.mcp.user.credential.user,model_llm_mcp_user_credential,base.group_user,1,0,0,1
-access_llm_mcp_user_credential_system,llm.mcp.user.credential.system,model_llm_mcp_user_credential,base.group_system,1,0,0,1
+access_llm_mcp_user_credential_system,llm.mcp.user.credential.system,model_llm_mcp_user_credential,base.group_system,1,1,1,1
 access_llm_mcp_oauth_state_system,llm.mcp.oauth.state.system,model_llm_mcp_oauth_state,base.group_system,0,0,0,0
 access_llm_mcp_user_bearer_wizard_user,llm.mcp.user.bearer.wizard.user,model_llm_mcp_user_bearer_wizard,base.group_user,1,1,1,0
+access_llm_mcp_tool_policy_rule_user,llm.mcp.tool.policy.rule.user,model_llm_mcp_tool_policy_rule,base.group_user,1,0,0,0
+access_llm_mcp_tool_policy_rule_system,llm.mcp.tool.policy.rule.system,model_llm_mcp_tool_policy_rule,base.group_system,1,1,1,1
+access_llm_mcp_connection_request_user,llm.mcp.connection.request.user,model_llm_mcp_connection_request,base.group_user,1,0,0,0
+access_llm_mcp_connection_request_system,llm.mcp.connection.request.system,model_llm_mcp_connection_request,base.group_system,1,0,0,1
+access_llm_mcp_install_request_user,llm.mcp.install.request.user,model_llm_mcp_install_request,base.group_user,1,0,0,0
+access_llm_mcp_install_request_system,llm.mcp.install.request.system,model_llm_mcp_install_request,base.group_system,1,0,0,1

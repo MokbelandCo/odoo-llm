@@ -215,12 +215,62 @@
                         <field name="server_info" readonly="1" />
                     </group>
                     <notebook>
+                        <page string="Plugin Instructions">
+                            <group>
+                                <field
+                    name="plugin_description"
+                    placeholder="Short description of this MCP plugin..."
+                  />
+                                <field
+                    name="llm_instructions"
+                    placeholder="Plugin-wide instructions sent to the AI assistant for eligible users..."
+                  />
+                                <field
+                    name="owner_user_id"
+                    groups="base.group_system"
+                    readonly="1"
+                    invisible="not owner_user_id"
+                  />
+                            </group>
+                        </page>
+                        <page
+              string="Tool Policy Rules"
+              groups="base.group_system"
+            >
+                            <div class="mb-2 d-flex justify-content-between align-items-center">
+                                <span class="text-muted small">
+                                    Rules are evaluated in ascending sequence (tie-break by ID) on
+                                    initial discovery and every refresh. First matching active rule wins.
+                                </span>
+                                <button
+                    name="action_apply_tool_policies"
+                    string="Apply Policies to Existing Tools"
+                    type="object"
+                    class="btn-secondary btn-sm"
+                  />
+                            </div>
+                            <field name="tool_policy_rule_ids">
+                                <tree editable="bottom">
+                                    <field name="sequence" widget="handle" />
+                                    <field name="active" widget="boolean_toggle" />
+                                    <field name="name" optional="show" />
+                                    <field name="match_type" />
+                                    <field name="match_target" />
+                                    <field name="pattern" />
+                                    <field name="set_default" />
+                                    <field name="set_always_include" />
+                                    <field name="set_portal_ai_safe" />
+                                </tree>
+                            </field>
+                        </page>
                         <page string="Tools" invisible="auth_scope == 'per_user'">
                             <field name="tool_ids">
                                 <tree>
                                     <field name="name" />
                                     <field name="title" />
                                     <field name="description" />
+                                    <field name="default" optional="show" />
+                                    <field name="always_include" optional="show" />
                                     <field name="active" />
                                 </tree>
                             </field>

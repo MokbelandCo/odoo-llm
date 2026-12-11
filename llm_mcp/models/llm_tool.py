@@ -31,6 +31,21 @@ class LLMTool(models.Model):
         help="Per-user connections whose external account listed this tool.",
     )
 
+    def _register_hook(self):
+        super()._register_hook()
+        # Ensure built-in MCP plugin tools are visible to internal users only
+        # (never portal-safe, Always Include for internal users).
+        self.env.cr.execute(
+            "UPDATE llm_tool SET category = 'general', always_include = 'internal' "
+            "WHERE decorator_model = 'llm.mcp.ai.tools' "
+            "AND (category IS NULL OR always_include = 'no')"
+        )
+        if "portal_ai_safe" in self._fields:
+            self.env.cr.execute(
+                "UPDATE llm_tool SET portal_ai_safe = false "
+                "WHERE decorator_model = 'llm.mcp.ai.tools' AND portal_ai_safe IS TRUE"
+            )
+
     @api.model
     def _get_available_implementations(self):
         implementations = super()._get_available_implementations()

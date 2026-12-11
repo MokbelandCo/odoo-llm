@@ -45,5 +45,37 @@
                 ('mcp_credential_ids.user_id', '=', user.id),
             ]</field>
         </record>
+
+        <record id="llm_mcp_server_rule_owner_or_shared" model="ir.rule">
+            <field name="name">MCP Clients: user-scoped clients visible only to owner or admin</field>
+            <field name="model_id" ref="model_llm_mcp_server" />
+            <field name="groups" eval="[(4, ref('base.group_user'))]" />
+            <field name="domain_force">[
+                '|',
+                ('owner_user_id', '=', False),
+                ('owner_user_id', '=', user.id),
+            ]</field>
+        </record>
+
+        <record id="llm_mcp_server_rule_admin_all" model="ir.rule">
+            <field name="name">MCP Clients: administrators see all clients</field>
+            <field name="model_id" ref="model_llm_mcp_server" />
+            <field name="groups" eval="[(4, ref('base.group_system'))]" />
+            <field name="domain_force">[(1, '=', 1)]</field>
+        </record>
+
+        <record id="llm_mcp_connection_request_rule_own" model="ir.rule">
+            <field name="name">MCP connection requests: own requests only</field>
+            <field name="model_id" ref="model_llm_mcp_connection_request" />
+            <field name="groups" eval="[(4, ref('base.group_user'))]" />
+            <field name="domain_force">[('user_id', '=', user.id)]</field>
+        </record>
+
+        <record id="llm_mcp_install_request_rule_own" model="ir.rule">
+            <field name="name">MCP install requests: own requests only</field>
+            <field name="model_id" ref="model_llm_mcp_install_request" />
+            <field name="groups" eval="[(4, ref('base.group_user'))]" />
+            <field name="domain_force">[('user_id', '=', user.id)]</field>
+        </record>
     </data>
 </odoo>

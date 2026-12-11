@@ -1,5 +1,7 @@
 import json
 import logging
+import threading
+import time
 from datetime import timedelta
 from urllib.parse import urlencode, urlparse
 
@@ -26,11 +28,37 @@ from .llm_mcp_security import (
     resolve_actor_uid,
     sign_actor,
 )
+from .llm_mcp_ssrf import validate_mcp_server_url
+from .llm_mcp_tool_policy_rule import PORTAL_REACHING_ALWAYS_INCLUDE
 
 _logger = logging.getLogger(__name__)
 
 OAUTH_CALLBACK_PATH = "/mcp/client/oauth/callback"
 MAX_TOOL_NAME = 64
+
+# Rate limits (per-user sliding windows, keyed by (dbname, user_id, ...))
+_RATE_LOCK = threading.Lock()
+_REFRESH_TIMESTAMPS = {}
+_CREATE_TIMESTAMPS = {}
+REFRESH_RATE_WINDOW_SECONDS = 300
+REFRESH_RATE_MAX_CALLS = 5
+CREATE_RATE_WINDOW_SECONDS = 3600
+CREATE_RATE_MAX_CALLS = 5
+
+FORBIDDEN_MODEL_SPEC_KEYS = frozenset(
+    {
+        "bearer_token",
+        "oauth_client_secret",
+        "oauth_access_token",
+        "oauth_refresh_token",
+        "oauth_code_verifier",
+        "oauth_state",
+        "command",
+        "args",
+        "mh_managed",
+        "mh_mcp_client_key",
+    }
+)
 
 
 def _request_session():
@@ -135,8 +163,33 @@ class LLMMCPServer(models.Model):
         "names are unique in Odoo, so a remote tool whose name is already used "
         "locally is imported as 'mcp<id>_<name>' when no prefix is set.",
     )
+    plugin_description = fields.Text(
+        string="Plugin Description",
+        help="Short human-readable description of this MCP plugin, distinct from "
+        "individual tool descriptions.",
+    )
+    llm_instructions = fields.Text(
+        string="LLM Instructions",
+        help="Plugin-wide instructions injected into the AI system prompt when "
+        "this MCP client is eligible for the user, even before its tools are loaded.",
+    )
+    owner_user_id = fields.Many2one(
+        "res.users",
+        string="Owner User",
+        ondelete="set null",
+        index=True,
+        help="When set, this MCP client is user-scoped to the owning user rather "
+        "than tenant-wide.",
+    )
 
     tool_ids = fields.One2many("llm.tool", "mcp_server_id", string="MCP Tools")
+    tool_policy_rule_ids = fields.One2many(
+        "llm.mcp.tool.policy.rule",
+        "server_id",
+        string="Tool Policy Rules",
+        help="Ordered rules evaluated in ascending sequence (tie-break by ID) "
+        "whenever tools are discovered or refreshed. First matching rule wins.",
+    )
     credential_ids = fields.One2many(
         "llm.mcp.user.credential",
         "server_id",
@@ -608,7 +661,9 @@ class LLMMCPServer(models.Model):
         )
         return registration["client_id"]
 
-    def _start_oauth_authorization(self, mode, session, user=None):
+    def _start_oauth_authorization(
+        self, mode, session, user=None, connection_request=None
+    ):
         """Create a bound authorization request and return the redirect action."""
         self.ensure_one()
         user = user or self.env.user
@@ -655,6 +710,9 @@ class LLMMCPServer(models.Model):
                 "resource": resource,
                 "client_id": client_id,
                 "token_endpoint": as_meta["token_endpoint"],
+                "connection_request_id": connection_request.id
+                if connection_request
+                else False,
             },
         )
         query = {
@@ -703,7 +761,12 @@ class LLMMCPServer(models.Model):
             return {"status": "rejected", "redirect": redirect, "message": error}
         server = auth_request.server_id.sudo()
         user = auth_request.user_id
-        redirect = server._form_url(auth_request.mode)
+        conn_req = auth_request.connection_request_id.sudo()
+        redirect = (
+            f"/web#id={conn_req.thread_id.id}&model=llm.thread&view_type=form"
+            if conn_req and conn_req.thread_id
+            else server._form_url(auth_request.mode)
+        )
         Credential = self.env["llm.mcp.user.credential"]
 
         def reject(message):
@@ -712,7 +775,14 @@ class LLMMCPServer(models.Model):
                 Credential._record_connect_error(server, user, message)
             else:
                 server.message_post(body=escape(message))
-            return {"status": "rejected", "redirect": redirect, "message": message}
+            if conn_req:
+                conn_req._complete_from_oauth_callback("rejected", message)
+            return {
+                "status": "rejected",
+                "redirect": redirect,
+                "message": message,
+                "from_chat": bool(conn_req),
+            }
 
         if params.get("error"):
             return reject(
@@ -756,7 +826,17 @@ class LLMMCPServer(models.Model):
                 server._refresh_user_tools(cred)
             except Exception as exc:  # noqa: BLE001 - shown to the user, not raised
                 cred.last_error = server._mcp_mask(str(exc))
-        return {"status": "connected", "redirect": redirect, "message": ""}
+        if conn_req:
+            conn_req._complete_from_oauth_callback(
+                "connected" if cred.state == "connected" else "rejected",
+                cred.last_error or "",
+            )
+        return {
+            "status": "connected",
+            "redirect": redirect,
+            "message": "",
+            "from_chat": bool(conn_req),
+        }
 
     # ------------------------------------------------------------------
     # Buttons
@@ -1024,22 +1104,83 @@ class LLMMCPServer(models.Model):
             suffix += 1
         return f"{base}_{suffix}"
 
-    def _update_tools(self, tools_data, credential=None):
-        """Upsert tools by remote name.
+    # ------------------------------------------------------------------
+    # Ordered Tool Policy Rules (mh-1761)
+    # ------------------------------------------------------------------
 
-        Shared: the server's tool set becomes exactly ``tools_data``.
-        Per user: ``credential`` is linked to exactly ``tools_data``; a tool is
-        deleted only when no user's grant lists it any more. The
-        ``llm.tool`` record rule shows a per-user tool only to users whose own
-        grant lists it.
+    def _evaluate_tool_policy(self, remote_name, local_name):
+        """Evaluate active policy rules in sequence ASC, id ASC; first match wins."""
+        self.ensure_one()
+        rules = (
+            self.sudo()
+            .tool_policy_rule_ids.filtered("active")
+            .sorted(key=lambda r: (r.sequence, r.id))
+        )
+        for rule in rules:
+            if rule._matches_tool(remote_name, local_name):
+                return rule
+        return self.env["llm.mcp.tool.policy.rule"]
+
+    def _apply_tool_policy_to_tools(self, tools=None):
+        """Re-evaluate ordered policy rules on existing tools idempotently.
+
+        Returns the number of tools whose flags changed.
         """
+        self.ensure_one()
+        Tool = self.env["llm.tool"].sudo().with_context(active_test=False)
+        target_tools = (
+            tools.sudo()
+            if tools is not None
+            else Tool.search([("mcp_server_id", "=", self.id)])
+        )
+        updated = 0
+        for tool in target_tools:
+            remote_name = tool.mcp_remote_name or tool.name
+            matched_rule = self._evaluate_tool_policy(remote_name, tool.name)
+            if not matched_rule:
+                continue
+            flag_vals = matched_rule._to_tool_flag_vals(Tool, existing_tool=tool)
+            diff = {k: v for k, v in flag_vals.items() if tool[k] != v}
+            if diff:
+                tool.write(diff)
+                updated += 1
+        return updated
+
+    def action_apply_tool_policies(self):
+        """Admin button to re-apply ordered tool policy rules to existing tools."""
+        self.ensure_one()
+        if not self.env.user._is_system():
+            raise AccessError(
+                _("Only administrators can apply MCP tool policy rules.")
+            )
+        updated = self._apply_tool_policy_to_tools()
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": _("Tool Policies Applied"),
+                "message": _("Updated flags on %d tool(s).") % updated,
+                "type": "success",
+                "sticky": False,
+                "next": {"type": "ir.actions.client", "tag": "soft_reload"},
+            },
+        }
+
+    def _update_tools_with_summary(self, tools_data, credential=None):
+        """Upsert tools by remote name, apply ordered policy rules, and return sync summary."""
         self.ensure_one()
         Tool = self.env["llm.tool"].sudo().with_context(active_test=False)
         existing = {
             tool.mcp_remote_name or tool.name: tool
             for tool in Tool.search([("mcp_server_id", "=", self.id)])
         }
+        prior_cred_tool_ids = (
+            set(credential.sudo().tool_ids.ids) if credential else set()
+        )
         seen = Tool.browse()
+        added = []
+        updated = []
+        removed = []
 
         for tool_data in tools_data:
             remote_name = tool_data.get("name")
@@ -1070,20 +1211,60 @@ class LLMMCPServer(models.Model):
                 tool_values["open_world_hint"] = annotations["openWorldHint"]
 
             tool = existing.get(remote_name)
+            local_name = tool.name if tool else self._local_tool_name(remote_name)
+            matched_rule = self._evaluate_tool_policy(remote_name, local_name)
+            if matched_rule:
+                tool_values.update(
+                    matched_rule._to_tool_flag_vals(Tool, existing_tool=tool)
+                )
+
             if tool:
-                tool.write(tool_values)
+                changed = {
+                    k: v
+                    for k, v in tool_values.items()
+                    if (
+                        (tool[k].id if hasattr(tool[k], "id") else tool[k]) != v
+                    )
+                }
+                if changed:
+                    tool.write(changed)
+                    updated.append(tool.name)
+                elif credential and tool.id not in prior_cred_tool_ids:
+                    added.append(tool.name)
             else:
-                tool_values["name"] = self._local_tool_name(remote_name)
+                tool_values["name"] = local_name
                 tool = Tool.create(tool_values)
                 existing[remote_name] = tool
+                added.append(tool.name)
             seen |= tool
 
         if credential:
+            removed_tools = credential.sudo().tool_ids - seen
+            removed = sorted(removed_tools.mapped("name"))
             credential.sudo().tool_ids = [(6, 0, seen.ids)]
             self._gc_unlinked_user_tools()
         else:
             stale = Tool.browse([t.id for t in existing.values()]) - seen
+            removed = sorted(stale.mapped("name"))
             stale.unlink()
+
+        return {
+            "added": sorted(set(added)),
+            "updated": sorted(set(updated) - set(added)),
+            "removed": removed,
+            "total": len(seen),
+        }
+
+    def _update_tools(self, tools_data, credential=None):
+        """Upsert tools by remote name.
+
+        Shared: the server's tool set becomes exactly ``tools_data``.
+        Per user: ``credential`` is linked to exactly ``tools_data``; a tool is
+        deleted only when no user's grant lists it any more. The
+        ``llm.tool`` record rule shows a per-user tool only to users whose own
+        grant lists it.
+        """
+        self._update_tools_with_summary(tools_data, credential=credential)
         return True
 
     def _gc_unlinked_user_tools(self):
@@ -1194,3 +1375,569 @@ class LLMMCPServer(models.Model):
                 error_text,
             )
             return {"error": error_text}
+
+    # ------------------------------------------------------------------
+    # Plugin discovery, eligibility & status (mh-1764)
+    # ------------------------------------------------------------------
+
+    def _mcp_is_user_eligible(self, user=None):
+        """Return True if ``user`` is eligible to see and use this MCP plugin."""
+        self.ensure_one()
+        target_user = user or self.env.user
+        if not target_user or not target_user.active or target_user.share:
+            return False
+        server = self.sudo()
+        if not server.is_active:
+            return False
+        if (
+            server.owner_user_id
+            and server.owner_user_id.id != target_user.id
+            and not target_user._is_system()
+        ):
+            return False
+        try:
+            self.with_user(target_user).check_access_rights("read")
+            self.with_user(target_user).check_access_rule("read")
+        except AccessError:
+            return False
+        return True
+
+    @api.model
+    def _mcp_eligible_plugins_for_user(self, user=None):
+        """Return all active MCP servers eligible for ``user`` (empty for portal/public)."""
+        target_user = user or self.env.user
+        if not target_user or not target_user.active or target_user.share:
+            return self.browse()
+        servers = self.with_user(target_user).search(
+            [("is_active", "=", True)], order="id asc"
+        )
+        return servers.filtered(lambda s: s._mcp_is_user_eligible(target_user))
+
+    def _mcp_user_plugin_status(self, user=None):
+        """Safe, secret-free plugin metadata and connection state for ``user``."""
+        self.ensure_one()
+        target_user = user or self.env.user
+        server = self.sudo()
+        loaded_tool_count = 0
+        connection_state = "unavailable"
+        can_connect = False
+
+        if server.auth_scope == "per_user":
+            cred = (
+                self.env["llm.mcp.user.credential"]
+                .sudo()
+                .search(
+                    [
+                        ("server_id", "=", server.id),
+                        ("user_id", "=", target_user.id),
+                    ],
+                    limit=1,
+                )
+            )
+            if cred and cred.state == "connected":
+                connection_state = "connected"
+                loaded_tool_count = len(cred.tool_ids.filtered("active"))
+            elif getattr(server, "mh_managed", False):
+                if getattr(server, "mh_managed_conflict", False) or not server.url:
+                    connection_state = "unavailable"
+                else:
+                    connection_state = "authentication_required"
+            else:
+                connection_state = "authentication_required"
+                can_connect = server.auth_type in ("oauth", "bearer")
+        else:
+            loaded_tool_count = len(server.tool_ids.filtered("active"))
+            if server.is_connected:
+                connection_state = "connected"
+            elif server.transport == "http":
+                if server.auth_type == "none" or server.bearer_token or server.oauth_access_token:
+                    connection_state = "connected"
+                elif (
+                    server.auth_type == "oauth"
+                    and server.oauth_grant_type == "authorization_code"
+                ):
+                    connection_state = "authentication_required"
+                else:
+                    connection_state = "unavailable"
+            elif server.transport == "internal":
+                connection_state = "connected"
+            else:
+                connection_state = "unavailable"
+
+        return {
+            "client_id": server.id,
+            "name": server.name,
+            "tool_name_prefix": server.tool_name_prefix or "",
+            "description": server._mcp_mask(server.plugin_description or ""),
+            "llm_instructions": server._mcp_mask(server.llm_instructions or ""),
+            "auth_scope": server.auth_scope,
+            "auth_type": server.auth_type,
+            "connection_state": connection_state,
+            "loaded_tool_count": loaded_tool_count,
+            "can_connect": can_connect,
+            "is_user_scoped": bool(server.owner_user_id),
+        }
+
+    # ------------------------------------------------------------------
+    # Single-client tool catalog refresh service (mh-1764)
+    # ------------------------------------------------------------------
+
+    @api.model
+    def _check_rate_limit(self, bucket, key, window_seconds, max_calls):
+        now = time.monotonic()
+        with _RATE_LOCK:
+            timestamps = [t for t in bucket.get(key, []) if now - t < window_seconds]
+            if len(timestamps) >= max_calls:
+                bucket[key] = timestamps
+                return False
+            timestamps.append(now)
+            bucket[key] = timestamps
+            return True
+
+    def _refresh_mcp_tools_for_user(self, user=None):
+        """Refresh tools for exactly this single eligible MCP client.
+
+        Validates caller authorization, client eligibility, per-user rate limit,
+        in-flight advisory lock, and connection state. Reuses the existing
+        discovery/sync path and MH-1761 policy engine.
+        """
+        self.ensure_one()
+        target_user = user or self.env.user
+        if not target_user or not target_user.active or target_user.share:
+            raise AccessError(
+                _("Only active internal users can refresh MCP tools.")
+            )
+        if not self._mcp_is_user_eligible(target_user):
+            raise AccessError(
+                _("You are not authorized to refresh tools for MCP client %s.")
+                % self.id
+            )
+
+        rate_key = (self.env.cr.dbname, target_user.id, self.id)
+        if not self._check_rate_limit(
+            _REFRESH_TIMESTAMPS,
+            rate_key,
+            REFRESH_RATE_WINDOW_SECONDS,
+            REFRESH_RATE_MAX_CALLS,
+        ):
+            raise UserError(
+                _(
+                    "Rate limit exceeded for refreshing MCP client '%s'. "
+                    "Please wait a few minutes before retrying."
+                )
+                % self.name
+            )
+
+        # Prevent overlapping refreshes for the same (server, user) within a transaction.
+        lock_key = ((self.id & 0xFFFFFFFF) << 16) ^ (target_user.id & 0xFFFF)
+        self.env.cr.execute(
+            "SELECT pg_try_advisory_xact_lock(%s, %s)",
+            [1764, lock_key],
+        )
+        locked = self.env.cr.fetchone()
+        if not locked or not locked[0]:
+            return {
+                "status": "in_progress",
+                "client_id": self.id,
+                "name": self.name,
+                "message": _("A tool refresh is already in progress for this client."),
+            }
+
+        server = self.sudo()
+        if server.auth_scope == "per_user":
+            cred = (
+                self.env["llm.mcp.user.credential"]
+                .sudo()
+                .search(
+                    [
+                        ("server_id", "=", server.id),
+                        ("user_id", "=", target_user.id),
+                    ],
+                    limit=1,
+                )
+            )
+            if not cred or cred.state != "connected":
+                return {
+                    "status": "authentication_required",
+                    "client_id": server.id,
+                    "name": server.name,
+                    "message": _(
+                        "Your account is not connected to '%s'. Connect first before refreshing tools."
+                    )
+                    % server.name,
+                }
+            try:
+                tools = server._get_http_client(cred).list_tools()
+                summary = server._update_tools_with_summary(tools, credential=cred)
+            except MCPAuthError as exc:
+                return {
+                    "status": "authentication_required",
+                    "client_id": server.id,
+                    "name": server.name,
+                    "message": server._mcp_mask(str(exc)),
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "status": "error",
+                    "client_id": server.id,
+                    "name": server.name,
+                    "error": server._mcp_mask(str(exc)),
+                }
+            return {
+                "status": "ok",
+                "client_id": server.id,
+                "name": server.name,
+                **summary,
+            }
+
+        # Shared client refresh
+        try:
+            if server.transport == "http":
+                if not server.is_connected:
+                    server.start_server()
+                tools = server._get_http_client().list_tools()
+                summary = server._update_tools_with_summary(tools)
+            elif server.transport == "stdio":
+                if not server.is_connected:
+                    server.start_server()
+                manager = server._get_manager()
+                tools = manager.list_tools() if manager else None
+                if tools is None:
+                    raise UserError(_("Failed to fetch tools from stdio MCP server."))
+                summary = server._update_tools_with_summary(tools)
+            elif server.transport == "internal":
+                server._apply_tool_policy_to_tools()
+                summary = {
+                    "added": [],
+                    "updated": [],
+                    "removed": [],
+                    "total": len(server.tool_ids),
+                }
+            else:
+                raise UserError(_("Unsupported transport '%s'.") % server.transport)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "error",
+                "client_id": server.id,
+                "name": server.name,
+                "error": server._mcp_mask(str(exc)),
+            }
+
+        return {
+            "status": "ok",
+            "client_id": server.id,
+            "name": server.name,
+            **summary,
+        }
+
+    # ------------------------------------------------------------------
+    # Shared backend MCP client creation service (mh-1765)
+    # ------------------------------------------------------------------
+
+    @api.model
+    def _validate_and_normalize_client_spec(
+        self,
+        spec,
+        *,
+        allow_stdio=False,
+        actor_user=None,
+        resolve_dns=True,
+    ):
+        """Validate and normalize an MCP client creation specification.
+
+        Reused by both the Odoo UI service and the model-callable
+        ``install_mcp_plugin`` tool. Enforces:
+        * Active internal user authorization (portal/public always rejected).
+        * Admin-only authorization for tenant-wide (``shared``) clients or
+          privileged tool policy rules.
+        * No secrets or arbitrary local commands from model-supplied specs.
+        * Strict SSRF URL validation (HTTPS, DNS/IP private/metadata blocking).
+        * Protection against overwriting system-managed or duplicate clients.
+        """
+        if not isinstance(spec, dict):
+            raise ValidationError(_("MCP client specification must be a JSON object."))
+        user = actor_user or self.env.user
+        if not user or not user.active or user.share:
+            raise AccessError(
+                _("Only active internal users can install or configure MCP clients.")
+            )
+        is_admin = user._is_system()
+
+        # Never accept secrets or protected system fields from model-supplied parameters.
+        if not allow_stdio:
+            forbidden = FORBIDDEN_MODEL_SPEC_KEYS.intersection(spec.keys())
+            if forbidden:
+                raise ValidationError(
+                    _(
+                        "Refused forbidden/secret parameter(s) in MCP client specification: %s"
+                    )
+                    % ", ".join(sorted(forbidden))
+                )
+
+        name = (spec.get("name") or "").strip()
+        if not name or len(name) > 120:
+            raise ValidationError(
+                _("Display name is required and must be at most 120 characters.")
+            )
+
+        transport = (spec.get("transport") or "http").strip()
+        allowed_transports = {"http", "stdio", "internal"} if allow_stdio else {"http"}
+        if transport not in allowed_transports:
+            raise ValidationError(
+                _(
+                    "Unsupported transport '%(transport)s'. Permitted transport(s): %(allowed)s."
+                )
+                % {
+                    "transport": transport,
+                    "allowed": ", ".join(sorted(allowed_transports)),
+                }
+            )
+
+        url = False
+        if transport == "http":
+            url = validate_mcp_server_url(
+                self.env, spec.get("url"), resolve_dns=resolve_dns
+            )
+
+        auth_scope = (spec.get("auth_scope") or "per_user").strip()
+        if auth_scope not in ("per_user", "shared"):
+            raise ValidationError(
+                _("Invalid auth_scope '%s'. Must be 'per_user' or 'shared'.")
+                % auth_scope
+            )
+        if auth_scope == "shared" and not is_admin:
+            raise AccessError(
+                _(
+                    "Only system administrators can install tenant-wide (shared) MCP clients. "
+                    "Use auth_scope='per_user' for user-scoped plugins."
+                )
+            )
+
+        auth_type = (spec.get("auth_type") or ("oauth" if auth_scope == "per_user" else "none")).strip()
+        if auth_type not in ("none", "bearer", "oauth"):
+            raise ValidationError(
+                _("Invalid auth_type '%s'. Must be 'none', 'bearer', or 'oauth'.")
+                % auth_type
+            )
+        if auth_scope == "per_user" and auth_type == "none":
+            raise ValidationError(
+                _("Per-user MCP clients require 'oauth' or 'bearer' authentication.")
+            )
+
+        oauth_grant_type = (
+            spec.get("oauth_grant_type")
+            or ("authorization_code" if auth_scope == "per_user" else "client_credentials")
+        ).strip()
+        if oauth_grant_type not in ("authorization_code", "client_credentials"):
+            raise ValidationError(
+                _("Invalid oauth_grant_type '%s'.") % oauth_grant_type
+            )
+        if auth_scope == "per_user" and auth_type == "oauth" and oauth_grant_type != "authorization_code":
+            raise ValidationError(
+                _("Per-user OAuth requires 'authorization_code' (Authorization Code + PKCE).")
+            )
+
+        oauth_scope = (spec.get("oauth_scope") or "mcp:tools").strip()
+        oauth_client_id = (spec.get("oauth_client_id") or "").strip() or False
+
+        prefix = (spec.get("tool_name_prefix") or "").strip()
+        if prefix and (len(prefix) > 32 or not all(c.isalnum() or c == "_" for c in prefix)):
+            raise ValidationError(
+                _("tool_name_prefix must contain only letters, digits, or underscores (max 32 chars).")
+            )
+
+        plugin_description = (spec.get("plugin_description") or spec.get("description") or "").strip()[:1000]
+        llm_instructions = (spec.get("llm_instructions") or "").strip()[:4000]
+
+        # Validate optional policy rules: untrusted/non-admin installs cannot auto-Always-Include or portal-expose!
+        raw_rules = spec.get("tool_policy_rules") or []
+        if not isinstance(raw_rules, list):
+            raise ValidationError(_("tool_policy_rules must be a list of rule objects."))
+        normalized_rules = []
+        for idx, rule_spec in enumerate(raw_rules):
+            if not isinstance(rule_spec, dict):
+                raise ValidationError(_("Each tool policy rule must be an object."))
+            set_always = rule_spec.get("set_always_include") or "unchanged"
+            set_portal = rule_spec.get("set_portal_ai_safe") or "unchanged"
+            set_default = rule_spec.get("set_default") or "unchanged"
+            if not is_admin:
+                if set_always not in ("unchanged", "no"):
+                    raise AccessError(
+                        _("Only administrators can configure Always Include policy rules on new MCP plugins.")
+                    )
+                if set_portal == "true":
+                    raise AccessError(
+                        _("Only administrators can mark MCP plugin tools as portal-safe.")
+                    )
+            if set_always in PORTAL_REACHING_ALWAYS_INCLUDE and set_portal != "true":
+                raise ValidationError(
+                    _("Portal-reaching Always Include policy rules require set_portal_ai_safe='true'.")
+                )
+            normalized_rules.append(
+                {
+                    "sequence": int(rule_spec.get("sequence", (idx + 1) * 10)),
+                    "active": bool(rule_spec.get("active", True)),
+                    "name": (rule_spec.get("name") or "")[:120],
+                    "match_type": rule_spec.get("match_type") or "exact",
+                    "match_target": rule_spec.get("match_target") or "remote",
+                    "pattern": (rule_spec.get("pattern") or "").strip(),
+                    "set_default": set_default,
+                    "set_always_include": set_always,
+                    "set_portal_ai_safe": set_portal,
+                }
+            )
+
+        # Duplicate identity check & system-managed protection
+        if transport == "http" and url:
+            canonical = canonical_resource(url)
+            existing_servers = self.sudo().with_context(active_test=False).search(
+                [("transport", "=", "http"), ("url", "!=", False)]
+            )
+            for existing in existing_servers:
+                if canonical_resource(existing.url) == canonical:
+                    if getattr(existing, "mh_managed", False):
+                        raise AccessError(
+                            _(
+                                "Cannot install or overwrite system-managed MCP client '%s'."
+                            )
+                            % existing.name
+                        )
+                    # Same canonical URL is a duplicate identity for same scope/owner
+                    same_owner = (
+                        not existing.owner_user_id
+                        or existing.owner_user_id.id == user.id
+                    )
+                    if same_owner or auth_scope == "shared":
+                        raise ValidationError(
+                            _(
+                                "An MCP client for '%(url)s' already exists (ID %(id)s: '%(name)s')."
+                            )
+                            % {
+                                "url": canonical,
+                                "id": existing.id,
+                                "name": existing.name,
+                            }
+                        )
+
+        return {
+            "name": name,
+            "transport": transport,
+            "url": url,
+            "auth_scope": auth_scope,
+            "auth_type": auth_type,
+            "oauth_grant_type": oauth_grant_type,
+            "oauth_scope": oauth_scope,
+            "oauth_client_id": oauth_client_id,
+            "tool_name_prefix": prefix or False,
+            "plugin_description": plugin_description or False,
+            "llm_instructions": llm_instructions or False,
+            "owner_user_id": False if auth_scope == "shared" else user.id,
+            "tool_policy_rules": normalized_rules,
+        }
+
+    @api.model
+    def _create_mcp_client_service(
+        self,
+        spec,
+        *,
+        actor_user=None,
+        allow_stdio=False,
+        test_connection=False,
+        discover_tools=False,
+        resolve_dns=True,
+    ):
+        """Single shared backend service for creating an MCP client (UI + AI tool).
+
+        Validates spec, checks rate limits, creates the ``llm.mcp.server`` and
+        ordered MH-1761 policy rules inside a savepoint, audits actor/changes,
+        and optionally tests connection / discovers tools for non-OAuth clients.
+        """
+        user = actor_user or self.env.user
+        normalized = self._validate_and_normalize_client_spec(
+            spec,
+            allow_stdio=allow_stdio,
+            actor_user=user,
+            resolve_dns=resolve_dns,
+        )
+
+        rate_key = (self.env.cr.dbname, user.id)
+        if not self._check_rate_limit(
+            _CREATE_TIMESTAMPS,
+            rate_key,
+            CREATE_RATE_WINDOW_SECONDS,
+            CREATE_RATE_MAX_CALLS,
+        ):
+            raise UserError(
+                _(
+                    "Rate limit exceeded for creating MCP clients. "
+                    "Please try again later."
+                )
+            )
+
+        rules_data = normalized.pop("tool_policy_rules", [])
+        server_vals = {**normalized, "is_active": True}
+
+        with self.env.cr.savepoint():
+            server = self.sudo().create(server_vals)
+            for rule_vals in rules_data:
+                self.env["llm.mcp.tool.policy.rule"].sudo().create(
+                    {**rule_vals, "server_id": server.id}
+                )
+            # Audit actor and configuration (no secrets).
+            scope_desc = (
+                "tenant-wide (shared)"
+                if server.auth_scope == "shared"
+                else f"user-scoped (owner={user.login})"
+            )
+            audit_msg = _(
+                "MCP client created by %(actor)s (uid=%(uid)s): transport=%(transport)s, "
+                "scope=%(scope)s, auth=%(auth)s, url=%(url)s."
+            ) % {
+                "actor": user.name,
+                "uid": user.id,
+                "transport": server.transport,
+                "scope": scope_desc,
+                "auth": server.auth_type,
+                "url": server.url or "",
+            }
+            server.message_post(body=escape(audit_msg))
+            _logger.info(
+                "MCP client id=%s created by uid=%s (%s) scope=%s auth=%s",
+                server.id,
+                user.id,
+                user.login,
+                server.auth_scope,
+                server.auth_type,
+            )
+
+        tools_discovered = 0
+        discovery_error = None
+        if (test_connection or discover_tools) and server.transport == "http":
+            if server.auth_scope == "shared" and server.auth_type == "none":
+                try:
+                    server.start_server()
+                    if discover_tools:
+                        tools_discovered = len(server.tool_ids)
+                except Exception as exc:  # noqa: BLE001
+                    discovery_error = server._mcp_mask(str(exc))
+
+        status_info = server._mcp_user_plugin_status(user)
+        result = {
+            "status": "created",
+            "client_id": server.id,
+            "name": server.name,
+            "url": server.url,
+            "transport": server.transport,
+            "auth_scope": server.auth_scope,
+            "auth_type": server.auth_type,
+            "connection_state": status_info["connection_state"],
+            "tools_discovered": tools_discovered,
+            "next_step": (
+                "Call request_mcp_connection(client_id) to prompt the user to connect via OAuth."
+                if server.auth_scope == "per_user"
+                else "Ready for use."
+            ),
+        }
+        if discovery_error:
+            result["discovery_warning"] = discovery_error
+        return result

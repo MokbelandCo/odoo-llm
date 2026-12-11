@@ -1,6 +1,6 @@
 {
     "name": "LLM MCP Client",
-    "version": "17.0.1.2.1",
+    "version": "17.0.1.3.0",
     "category": "Technical",
     "summary": "MCP client that imports tools from external Model Context Protocol servers",
     "description": """
@@ -22,7 +22,7 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "license": "LGPL-3",
-    "depends": ["base", "mail", "llm", "llm_tool", "llm_thread"],
+    "depends": ["base", "mail", "bus", "llm", "llm_tool", "llm_thread", "llm_assistant"],
     "external_dependencies": {
         "python": ["requests"],
     },
@@ -33,6 +33,13 @@
         "views/llm_tool_views.xml",
         "views/llm_menu_views.xml",
     ],
+    "assets": {
+        "web.assets_backend": [
+            "llm_mcp/static/src/services/llm_store_service_patch.js",
+            "llm_mcp/static/src/components/llm_tool_message_patch.js",
+            "llm_mcp/static/src/components/llm_tool_message_patch.xml",
+        ],
+    },
     "images": [
         "static/description/banner.jpeg",
         "static/description/mcp-diagram.png",
