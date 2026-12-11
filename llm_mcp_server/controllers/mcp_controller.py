@@ -270,8 +270,10 @@ class MCPController(http.Controller):
         # Update session user_id if we have a session and authenticated user
         if session_id and request.env.user and not request.env.user._is_public():
             config = self._get_request_config()
-            session = request.env["llm.mcp.session"].get_session(
-                session_id, server_config=config
+            session = (
+                request.env["llm.mcp.session"]
+                .sudo()
+                .get_session(session_id, server_config=config)
             )
             if session and not session.user_id:
                 session.user_id = request.env.user.id
