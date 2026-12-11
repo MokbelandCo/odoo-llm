@@ -46,7 +46,8 @@
                 <div class="card-body">
                     <h3 class="card-title">Authorize MCP client</h3>
                     <p>
-                        <strong t-out="client_name"/> wants to access Odoo MCP tools
+                        <t t-set="brand_name" t-value="request.env['llm.mcp.server.config'].get_oauth_brand_name()"/>
+                        <strong t-out="client_name"/> wants to access <t t-out="brand_name"/> MCP tools
                         using scope <code t-out="scope"/>.
                     </p>
                     <p class="text-muted">

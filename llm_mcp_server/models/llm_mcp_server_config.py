@@ -307,6 +307,14 @@ class LLMMCPServerConfig(models.Model):
             return self.oauth_issuer_url.rstrip("/")
         return self.get_base_url()
 
+    @api.model
+    def get_oauth_brand_name(self):
+        """Product name shown on the MCP OAuth consent screen.
+
+        Override this method to rebrand the consent page.
+        """
+        return "Odoo"
+
     def get_resource_metadata_url(self):
         """RFC 9728 path-aware protected resource metadata URL."""
         self.ensure_one()
