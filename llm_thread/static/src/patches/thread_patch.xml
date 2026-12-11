@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<templates xml:space="preserve">
+    <t t-name="llm_thread.Thread" t-inherit="mail.Thread" t-inherit-mode="extension">
+        <xpath
+            expr="//t[@t-foreach=&quot;props.order === 'asc' ? props.thread.nonEmptyMessages : [...props.thread.nonEmptyMessages].reverse()&quot;]"
+            position="attributes"
+        >
+            <attribute name="t-foreach">visibleMessages</attribute>
+        </xpath>
+    </t>
+</templates>

@@ -1,6 +1,10 @@
 /** @odoo-module **/
 
 import { Thread } from "@mail/core/common/thread";
+import {
+  computeThreadToolGrouping,
+  isCompactToolOnlyMessage,
+} from "@llm_thread/utils/tool_grouping";
 import { patch } from "@web/core/utils/patch";
 import { useService } from "@web/core/utils/hooks";
 
@@ -111,15 +115,45 @@ patch(Thread.prototype, {
   },
 
   /**
-   * Override isSquashed to prevent squashing messages with different LLM roles.
-   * For matching roles, apply standard Odoo grouping (author, timing, etc.).
+   * Visual-only tool request/result grouping for LLM threads.
+   */
+  get llmToolGrouping() {
+    if (!this.isLLMThread) {
+      return null;
+    }
+    return computeThreadToolGrouping(this.props.thread?.nonEmptyMessages || []);
+  },
+
+  /**
+   * Messages to render in the thread, suppressing paired tool result cards so
+   * each request+result renders as one compact row with no blank placeholder.
+   */
+  get visibleMessages() {
+    const base = this.props.thread?.nonEmptyMessages || [];
+    const ordered = this.props.order === "asc" ? base : [...base].reverse();
+    if (!this.isLLMThread) {
+      return ordered;
+    }
+    const suppressed = this.llmToolGrouping?.suppressedToolMessageIds;
+    if (!suppressed || suppressed.size === 0) {
+      return ordered;
+    }
+    return ordered.filter((msg) => !suppressed.has(msg.id));
+  },
+
+  /**
+   * Override isSquashed to prevent squashing messages with different LLM roles
+   * or squashing compact tool rows with normal messages.
    * @param {Object} msg - Current message
    * @param {Object} prevMsg - Previous message
    * @returns {Boolean} Whether messages should be squashed together
    */
   isSquashed(msg, prevMsg) {
-    if (this.isLLMThread && prevMsg && (msg.llm_role || prevMsg.llm_role)) {
-      if (msg.llm_role !== prevMsg.llm_role) {
+    if (this.isLLMThread && prevMsg) {
+      if (isCompactToolOnlyMessage(msg) || isCompactToolOnlyMessage(prevMsg)) {
+        return false;
+      }
+      if ((msg.llm_role || prevMsg.llm_role) && msg.llm_role !== prevMsg.llm_role) {
         return false;
       }
     }

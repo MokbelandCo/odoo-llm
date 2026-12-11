@@ -1,6 +1,7 @@
 import contextlib
 import json
 import logging
+import re
 
 import emoji
 import markdown2
@@ -9,6 +10,7 @@ from psycopg2 import OperationalError
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
+from odoo.tools import html2plaintext
 
 from odoo.addons.llm_tool.decorators import llm_tool
 
@@ -16,6 +18,17 @@ _logger = logging.getLogger(__name__)
 
 CHAT_MODEL_USES = ("chat", "multimodal")
 TITLE_UPDATE_BUS_TYPE = "llm_thread/title_updated"
+AUTO_NAME_TOOL_NAME = "rename_current_thread"
+AUTO_NAME_SYSTEM_INSTRUCTION = (
+    "This is a new, unnamed conversation. On this first turn, call the "
+    "`rename_current_thread` tool once with a concise, meaningful title "
+    "(3 to 6 words) summarizing the user's request, in the same language as "
+    "the user's message. Do not include sensitive patient identifiers (such as "
+    "full names, dates of birth, phone numbers, emails, health card numbers, "
+    "or private personal data) in the title. Still answer the user's request "
+    "normally without mentioning the rename; if renaming fails, continue "
+    "answering normally."
+)
 
 
 class RelatedRecordProxy:
@@ -110,6 +123,13 @@ class LLMThread(models.Model):
     name = fields.Char(
         string="Title",
         required=True,
+    )
+    auto_name_pending = fields.Boolean(
+        string="Auto-Name Pending",
+        default=False,
+        copy=False,
+        help="True when this thread was created without an explicit user title "
+        "and is eligible for automatic naming on its first substantive prompt.",
     )
     user_id = fields.Many2one(
         "res.users",
@@ -215,6 +235,8 @@ class LLMThread(models.Model):
                 vals["model_id"] = resolved.id
 
             if not vals.get("name"):
+                if "auto_name_pending" not in vals:
+                    vals["auto_name_pending"] = True
                 # If linked to a record, use its display name
                 if vals.get("model") and vals.get("res_id"):
                     try:
@@ -227,19 +249,24 @@ class LLMThread(models.Model):
                     except Exception:
                         # Model doesn't exist or access error, use technical format
                         vals["name"] = f"AI Chat - {vals['model']}#{vals['res_id']}"
+                    needs_unique_name.append(False)
                 else:
                     # Generic name - will add unique ID after creation
                     vals["name"] = "New Chat"
                     needs_unique_name.append(True)
             else:
+                if "auto_name_pending" not in vals:
+                    vals["auto_name_pending"] = False
                 needs_unique_name.append(False)
 
         records = super().create(vals_list)
 
-        # Update generic thread names to include unique ID
+        # Update generic thread names to include unique ID without clearing auto_name_pending
         for record, needs_update in zip(records, needs_unique_name):
             if needs_update:
-                record.name = f"New Chat #{record.id}"
+                record.with_context(llm_skip_auto_name_clear=True).write(
+                    {"name": f"New Chat #{record.id}"}
+                )
 
         return records
 
@@ -275,7 +302,88 @@ class LLMThread(models.Model):
         """
         self.ensure_one()
         selected = self.tool_ids.filtered("active")
-        return selected | self._get_always_include_tools()
+        tools = selected | self._get_always_include_tools()
+        if self._can_auto_name_thread():
+            rename_tool = self._get_rename_thread_tool()
+            if rename_tool:
+                tools = tools | rename_tool
+        return tools
+
+    @api.model
+    def _is_substantive_auto_name_prompt(self, body):
+        """Return True when a user prompt has enough real text to derive a title."""
+        if not body:
+            return False
+        plain = re.sub(r"\s+", " ", html2plaintext(str(body))).strip()
+        return len(re.findall(r"[^\W_]", plain, re.UNICODE)) >= 2
+
+    def _get_rename_thread_tool(self):
+        """Return the active rename_current_thread tool if accessible to the caller."""
+        return self.env["llm.tool"].search(
+            [("name", "=", AUTO_NAME_TOOL_NAME), ("active", "=", True)],
+            limit=1,
+        )
+
+    def _can_auto_name_thread(self):
+        """Return True when this thread is eligible for first-prompt auto-naming.
+
+        Eligibility requires:
+        - The thread is newly created without an explicit user title (auto_name_pending).
+        - The current turn is by an internal user with write access (never external/portal).
+        - The rename_current_thread tool is active and accessible.
+        - Exactly one non-error user message exists, and it is substantive.
+        - No completed non-error assistant final response or prior rename attempt exists.
+        """
+        self.ensure_one()
+        if not self.auto_name_pending:
+            return False
+        if self.env.user.share or self.env.context.get("llm_shared_external_turn"):
+            return False
+        if not self.check_access_rights("write", raise_exception=False):
+            return False
+        try:
+            self.check_access_rule("write")
+        except AccessError:
+            return False
+        if not self._get_rename_thread_tool():
+            return False
+
+        messages = self.env["mail.message"].sudo().search(
+            [
+                ("model", "=", self._name),
+                ("res_id", "=", self.id),
+                ("llm_role", "!=", False),
+                ("is_error", "=", False),
+            ],
+            order="id asc",
+        )
+        user_messages = messages.filtered(lambda m: m.llm_role == "user")
+        if not user_messages:
+            return False
+        if not any(
+            self._is_substantive_auto_name_prompt(msg.body) for msg in user_messages
+        ):
+            return False
+
+        for msg in messages:
+            if msg.llm_role == "tool":
+                data = msg.body_json or {}
+                if (
+                    data.get("tool_name") == AUTO_NAME_TOOL_NAME
+                    and data.get("status") not in ("requested", "executing")
+                ):
+                    return False
+            elif msg.llm_role == "assistant":
+                data = msg.body_json or {}
+                has_calls = bool(data.get("tool_calls"))
+                if not has_calls and html2plaintext(msg.body or "").strip():
+                    return False
+        return True
+
+    def _get_auto_name_instruction(self):
+        """System instruction prompting the model to title the thread once."""
+        self.ensure_one()
+        return AUTO_NAME_SYSTEM_INSTRUCTION
 
     @api.depends("message_ids.attachment_ids")
     def _compute_attachment_ids(self):
@@ -792,6 +900,11 @@ class LLMThread(models.Model):
         old_names = {}
         if "name" in vals:
             old_names = {thread.id: thread.name for thread in self.sudo()}
+            if (
+                not self.env.context.get("llm_skip_auto_name_clear")
+                and "auto_name_pending" not in vals
+            ):
+                vals = {**vals, "auto_name_pending": False}
         res = super().write(vals)
         if "name" in vals:
             for thread in self:
@@ -878,7 +991,18 @@ class LLMThreadRenameTool(models.AbstractModel):
         # Normal ORM write path under the acting user's permissions (no sudo).
         thread.check_access_rights("write")
         thread.check_access_rule("write")
+        if self.env.context.get("llm_auto_name_turn"):
+            initial_title = self.env.context.get("llm_auto_name_initial_title")
+            thread.invalidate_recordset(["name", "auto_name_pending"])
+            if (
+                not thread.auto_name_pending
+                and initial_title is not None
+                and thread.name != initial_title
+            ):
+                return {"renamed": False, "name": thread.name}
         if thread.name == cleaned:
+            if thread.auto_name_pending:
+                thread.write({"auto_name_pending": False})
             return {"renamed": False, "name": thread.name}
         thread.write({"name": cleaned})
         return {"renamed": True, "name": thread.name}
