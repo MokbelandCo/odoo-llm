@@ -45,6 +45,11 @@ class LLMMCPOAuthState(models.Model):
     resource = fields.Char(required=True, readonly=True)
     client_id = fields.Char(readonly=True)
     token_endpoint = fields.Char(required=True, readonly=True)
+    connection_request_id = fields.Many2one(
+        "llm.mcp.connection.request",
+        ondelete="set null",
+        readonly=True,
+    )
     expires_at = fields.Datetime(required=True, readonly=True)
     used_at = fields.Datetime(readonly=True)
 

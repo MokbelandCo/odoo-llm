@@ -68,6 +68,18 @@ class LLMMCPUserBearerWizard(models.TransientModel):
         cred = self.credential_id.sudo()
         if not cred:
             raise UserError(_("Enter your personal token."))
+        req_token = self.env.context.get("mcp_connection_request_token")
+        if req_token:
+            req = (
+                self.env["llm.mcp.connection.request"]
+                .sudo()
+                .search(
+                    [("token", "=", req_token), ("user_id", "=", self.env.uid)],
+                    limit=1,
+                )
+            )
+            if req:
+                req._complete_from_oauth_callback("connected")
         return {
             "type": "ir.actions.client",
             "tag": "display_notification",
