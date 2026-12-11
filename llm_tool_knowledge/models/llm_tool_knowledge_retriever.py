@@ -16,12 +16,14 @@ class LLMToolKnowledgeRetriever(models.Model):
 
     @api.model
     def _get_available_collections(self):
-        """Retrieve a list of available resource collections.
+        """Retrieve a list of active resource collections visible to the current user.
 
         Returns:
             list: List of tuples with collection_id and name
         """
-        Collection = self.env["llm.knowledge.collection"].sudo()
+        Collection = self.env["llm.knowledge.collection"]
+        if not Collection.check_access_rights("read", raise_exception=False):
+            return []
         collections = Collection.search([("active", "=", True)])
         return [(str(collection.id), collection.name) for collection in collections]
 
@@ -80,10 +82,15 @@ class LLMToolKnowledgeRetriever(models.Model):
         )
         collection = None
         if collection_id:
-            collection = self.env["llm.knowledge.collection"].browse(collection_id)
+            collection = (
+                self.env["llm.knowledge.collection"].browse(collection_id).exists()
+            )
 
         if not collection:
             raise ValueError("Collection not found")
+
+        collection.check_access_rights("read")
+        collection.check_access_rule("read")
 
         search_limit = top_n * top_k * 2
 

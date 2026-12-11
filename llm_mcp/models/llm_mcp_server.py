@@ -440,6 +440,15 @@ class LLMMCPServer(models.Model):
 
     def _get_mcp_actor(self):
         """The tenant user who initiated this call. Fails closed (private)."""
+        if self.env.context.get("portal_ai_session_id"):
+            raise MCPAuthError(
+                _(
+                    'The MCP server "%s" authenticates each Odoo user separately, '
+                    "and unauthenticated or portal visitor sessions cannot use "
+                    "another user's credential. The call was blocked."
+                )
+                % self.name
+            )
         uid = resolve_actor_uid(self.env)
         user = self.env["res.users"].sudo().browse(uid).exists() if uid else None
         if not user or not user.active or user.share:

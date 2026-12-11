@@ -514,6 +514,21 @@ class TestLLMMCPPerUser(TransactionCase):
         )
         self.assertIn("could not be verified", result["error"])
 
+    def test_portal_ai_session_blocks_internal_actor_credential(self):
+        self._connect(self.user_a, "mgmt_a")
+        ctx = {
+            ACTOR_CONTEXT_KEY: sign_actor(self.env, self.user_a.id),
+            "portal_ai_session_id": 42,
+        }
+        calls_before = len(self.remote.seen_tokens)
+        result = (
+            self.server.with_user(self.user_a)
+            .with_context(**ctx)
+            .execute_tool("odoo_record_retriever", {})
+        )
+        self.assertIn("error", result)
+        self.assertEqual(len(self.remote.seen_tokens), calls_before)
+
     # -- refresh -------------------------------------------------------------------
 
     def test_expired_access_token_refreshes_and_rotates(self):
