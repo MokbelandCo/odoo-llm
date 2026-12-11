@@ -1,0 +1,11 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_llm_knowledge_collection_portal,llm.knowledge.collection.portal,llm_knowledge.model_llm_knowledge_collection,base.group_portal,1,0,0,0
+access_llm_knowledge_collection_public,llm.knowledge.collection.public,llm_knowledge.model_llm_knowledge_collection,base.group_public,1,0,0,0
+access_llm_resource_portal,llm.resource.portal,llm_knowledge.model_llm_resource,base.group_portal,1,0,0,0
+access_llm_resource_public,llm.resource.public,llm_knowledge.model_llm_resource,base.group_public,1,0,0,0
+access_llm_knowledge_chunk_portal,llm.knowledge.chunk.portal,llm_knowledge.model_llm_knowledge_chunk,base.group_portal,1,0,0,0
+access_llm_knowledge_chunk_public,llm.knowledge.chunk.public,llm_knowledge.model_llm_knowledge_chunk,base.group_public,1,0,0,0
+access_llm_knowledge_security_tools_user,llm.knowledge.security.tools.user,model_llm_knowledge_security_tools,base.group_user,1,0,0,0
+access_llm_knowledge_security_tools_portal,llm.knowledge.security.tools.portal,model_llm_knowledge_security_tools,base.group_portal,1,0,0,0
+access_llm_knowledge_security_tools_public,llm.knowledge.security.tools.public,model_llm_knowledge_security_tools,base.group_public,1,0,0,0
+access_llm_knowledge_sync_job_manager,llm.knowledge.sync.job.manager,model_llm_knowledge_sync_job,llm.group_llm_manager,1,1,1,1

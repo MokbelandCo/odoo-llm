@@ -13,10 +13,14 @@ class LLMTool(models.Model):
 
     @api.model
     def _get_mcp_server_config(self):
+        Config = self.env["llm.mcp.server.config"].sudo()
         config_id = self.env.context.get("mcp_server_config_id")
-        if config_id:
-            return self.env["llm.mcp.server.config"].browse(config_id).exists()
-        return self.env["llm.mcp.server.config"].get_active_config()
+        config = (
+            Config.browse(config_id).exists()
+            if config_id
+            else Config.get_active_config()
+        )
+        return config.with_env(self.env)
 
     @api.model
     def get_mcp_tools_list(self, params=None):
