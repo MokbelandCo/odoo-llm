@@ -32,7 +32,7 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.11.0",
+    "version": "17.0.1.12.0",  # Last updated: commit 44510cdd (2026-12-11)
     "depends": ["base", "mail", "web", "llm", "llm_tool"],
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
@@ -65,6 +65,7 @@ Contact: support@apexive.com
             "llm_thread/static/src/components/llm_related_record/llm_record_picker_dialog.js",
             "llm_thread/static/src/components/llm_related_record/llm_record_picker_dialog.xml",
             # Tool Message component for displaying tool results
+            "llm_thread/static/src/utils/tool_grouping.js",
             "llm_thread/static/src/components/llm_tool_message/llm_tool_message.js",
             "llm_thread/static/src/components/llm_tool_message/llm_tool_message.xml",
             "llm_thread/static/src/components/llm_tool_message/llm_tool_message.scss",
@@ -80,6 +81,7 @@ Contact: support@apexive.com
             "llm_thread/static/src/patches/composer_patch.js",
             "llm_thread/static/src/patches/composer_patch.xml",
             "llm_thread/static/src/patches/thread_patch.js",
+            "llm_thread/static/src/patches/thread_patch.xml",
             "llm_thread/static/src/patches/thread_model_patch.js",
             "llm_thread/static/src/patches/thread_service_patch.js",
             "llm_thread/static/src/patches/chatter_patch.js",

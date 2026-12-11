@@ -318,6 +318,10 @@ export const llmStoreService = {
             this.stopStreaming(threadId);
             break;
 
+          case "thread_title_updated":
+            this.handleTitleUpdate(data);
+            break;
+
           case "tool_called":
           case "tool_succeeded":
           case "tool_failed":
@@ -445,6 +449,7 @@ export const llmStoreService = {
 
         const threadData = {
           name: threadName,
+          auto_name_pending: true,
           provider_id: firstProvider.id,
           model_id: firstModel.id,
         };
