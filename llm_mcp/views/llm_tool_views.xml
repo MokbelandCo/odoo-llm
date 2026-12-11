@@ -5,12 +5,50 @@
         <field name="model">llm.tool</field>
         <field name="inherit_id" ref="llm_tool.view_llm_tool_form" />
         <field name="arch" type="xml">
-            <xpath expr="//field[@name='implementation']" position="after">
-                <field
-                    name="mcp_server_id"
+            <xpath expr="//group[@name='basic_configuration']" position="after">
+                <group
+                    name="mcp_connection"
+                    string="MCP Connection"
                     invisible="implementation != 'mcp'"
-                    required="implementation == 'mcp'"
-                />
+                >
+                    <field
+                        name="mcp_server_id"
+                        required="implementation == 'mcp'"
+                    />
+                    <field name="mcp_remote_name" readonly="1" />
+                    <field
+                        name="mcp_credential_ids"
+                        readonly="1"
+                        groups="base.group_system"
+                    >
+                        <tree create="0" delete="0" edit="0">
+                            <field name="user_id" />
+                            <field name="auth_kind" />
+                            <field
+                                name="state"
+                                widget="badge"
+                                decoration-success="state == 'connected'"
+                                decoration-warning="state == 'expired'"
+                                decoration-danger="state == 'error'"
+                            />
+                            <field name="token_expiry" optional="show" />
+                            <field name="connected_on" optional="hide" />
+                            <field name="last_error" optional="hide" />
+                        </tree>
+                    </field>
+                </group>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="view_llm_tool_tree_mcp" model="ir.ui.view">
+        <field name="name">llm.tool.tree.mcp</field>
+        <field name="model">llm.tool</field>
+        <field name="inherit_id" ref="llm_tool.view_llm_tool_tree" />
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='implementation']" position="after">
+                <field name="mcp_server_id" optional="hide" />
+                <field name="mcp_remote_name" optional="hide" />
             </xpath>
         </field>
     </record>

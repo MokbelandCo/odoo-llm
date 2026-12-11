@@ -1,0 +1,34 @@
+---
+description: Guardrail whenever adding or modifying fields or ORM defaults on llm.tool, which syncs decorated function tools via raw SQL
+globs:
+  - "llm_tool/**/*.py"
+  - "**/models/llm_tool*.py"
+alwaysApply: false
+---
+# `llm.tool` Raw SQL Sync & ORM Default Guardrail
+
+`llm_tool/models/llm_tool.py` (`_sync_tools_to_db()`) intentionally uses **parameterized raw SQL** under a transaction-scoped PostgreSQL advisory lock (`pg_try_advisory_xact_lock`) so concurrent Odoo workers do not hit `SerializationFailure` during startup module loading.
+
+Because raw SQL **bypasses Odoo ORM `create()` and `default_get()`**, any column omitted from `INSERT INTO llm_tool` is stored as `NULL` (or its Postgres column default, if any) instead of the Python ORM `default=`.
+
+## Mandatory Review Checklist
+
+Whenever you **add, rename, or change a field or ORM default on `llm.tool`** (in `llm_tool` or any extending module):
+
+1. **SQL `SELECT`, `INSERT`, and `UPDATE` in `_sync_tools_to_db()`**:
+   - Verify whether the field must be populated on `INSERT` so new registry-managed function tools receive the ORM-equivalent default (e.g. `category = 'general'`, `always_include = 'no'`, `"default" = false`, `requires_user_consent = false`).
+   - Update `_SYNC_SQL_INSERT_COLUMNS` or document an explicit exclusion in `_SYNC_SQL_OMITTED_DEFAULTS` with a clear security/operational justification.
+   - Always use parameterized SQL (`%s`), never string interpolation.
+2. **Change detection (`_raw_values_changed()`) and manual override preservation**:
+   - Never overwrite rows with `auto_update = false`.
+   - Preserve explicitly configured categories (including `technical` and third-party `selection_add` values) on `UPDATE`; only repair `NULL`/empty `category` on registry-managed `auto_update = true` rows.
+   - Do not blindly reset admin-managed flags on every startup.
+3. **Security & audience defaults**:
+   - Never auto-enable external exposure in raw SQL (e.g. `portal_ai_safe` must remain falsy unless explicitly configured by an authorized mechanism).
+   - Confirm record rules (category rules, per-user MCP grant rule, global portal-safe ceiling) still behave as intended for newly SQL-synced rows.
+4. **Migration / controlled backfill**:
+   - If an existing column was previously left `NULL` on registry-managed rows, provide an idempotent migration or controlled reconciliation that repairs only affected registry-managed rows without blindly reclassifying XML-managed, MCP, or manually locked (`auto_update = false`) rows.
+5. **Concurrency & cache**:
+   - Do **not** replace `_sync_tools_to_db()` with ORM `create()`/`write()` during `_register_hook()`; keep the advisory lock, XML-managed exemptions, deactivation semantics, and `self.invalidate_model()`.
+6. **Regression tests**:
+   - Update or add tests in `llm_tool/tests/test_llm_tool_sync_category.py` covering the new field/default, manual override preservation, and the SQL-vs-ORM default contract test.
