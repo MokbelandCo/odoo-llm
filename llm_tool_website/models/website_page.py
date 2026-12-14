@@ -90,14 +90,17 @@ class WebsiteToolPage(models.Model):
             Dictionary with created page details
         """
         ws = self._resolve_website(website)
-        result = ws.new_page(name=name, add_menu=add_menu)
+        ws_ctx = self._website_context(ws)
+        result = ws.with_context(**ws_ctx).new_page(name=name, add_menu=add_menu)
 
         page_id = result.get("page_id")
         if page_id:
-            page = self.env["website.page"].browse(page_id)
+            page = self.env["website.page"].with_context(**ws_ctx).browse(page_id)
         else:
-            page = self.env["website.page"].search(
-                [("url", "=", result.get("url"))], limit=1
+            page = self.env["website.page"].with_context(**ws_ctx).search(
+                list(ws.website_domain()) + [("url", "=", result.get("url"))],
+                order="website_id asc, id asc",
+                limit=1,
             )
 
         return {
@@ -174,17 +177,25 @@ class WebsiteToolPage(models.Model):
         if not vals and not view_vals:
             raise UserError(_("No fields to update"))
 
+        ws_ctx = self._website_context(ws)
         if vals:
-            page_rec.write(vals)
+            page_rec.with_context(**ws_ctx).write(vals)
         if view_vals:
-            page_rec.view_id.write(view_vals)
+            page_rec.view_id.with_context(**ws_ctx).write(view_vals)
+
+        # Re-resolve effective site-specific page if COW occurred on a shared page
+        effective_page = (
+            self._resolve_page(vals.get("url") or page_rec.url, ws)
+            if not page_rec.website_id
+            else page_rec
+        )
 
         return {
-            "id": page_rec.id,
-            "name": page_rec.name,
-            "url": page_rec.url,
-            "is_published": page_rec.is_published,
-            "message": f"Page '{page_rec.name}' updated",
+            "id": effective_page.id,
+            "name": effective_page.name,
+            "url": effective_page.url,
+            "is_published": effective_page.is_published,
+            "message": f"Page '{effective_page.name}' updated",
         }
 
     @llm_tool(destructive_hint=True)
@@ -208,15 +219,21 @@ class WebsiteToolPage(models.Model):
             Dictionary with publish result
         """
         ws = self._resolve_website(website)
+        ws_ctx = self._website_context(ws)
         page_rec = self._resolve_page(page, ws)
-        page_rec.is_published = publish
+        page_rec.with_context(**ws_ctx).write({"is_published": publish})
+        effective_page = (
+            self._resolve_page(page_rec.url, ws)
+            if not page_rec.website_id
+            else page_rec
+        )
         action = "published" if publish else "unpublished"
         return {
-            "id": page_rec.id,
-            "name": page_rec.name,
-            "url": page_rec.url,
-            "is_published": page_rec.is_published,
-            "message": f"Page '{page_rec.name}' {action}",
+            "id": effective_page.id,
+            "name": effective_page.name,
+            "url": effective_page.url,
+            "is_published": effective_page.is_published,
+            "message": f"Page '{effective_page.name}' {action}",
         }
 
     @llm_tool(destructive_hint=True)
@@ -242,14 +259,19 @@ class WebsiteToolPage(models.Model):
             Dictionary with cloned page details
         """
         ws = self._resolve_website(website)
+        ws_ctx = self._website_context(ws)
         page_rec = self._resolve_page(page, ws)
 
-        new_url = self.env["website.page"].clone_page(
-            page_rec.id, page_name=new_name, clone_menu=clone_menu
+        new_url = (
+            self.env["website.page"]
+            .with_context(**ws_ctx)
+            .clone_page(page_rec.id, page_name=new_name, clone_menu=clone_menu)
         )
 
-        new_page = self.env["website.page"].search(
-            ws.website_domain() + [("url", "=", new_url)], limit=1
+        new_page = self.env["website.page"].with_context(**ws_ctx).search(
+            list(ws.website_domain()) + [("url", "=", new_url)],
+            order="website_id asc, id asc",
+            limit=1,
         )
 
         return {
@@ -280,10 +302,11 @@ class WebsiteToolPage(models.Model):
             Dictionary with deletion result
         """
         ws = self._resolve_website(website)
+        ws_ctx = self._website_context(ws)
         page_rec = self._resolve_page(page, ws)
         page_name = page_rec.name
         page_url = page_rec.url
-        page_rec.unlink()
+        page_rec.with_context(**ws_ctx).unlink()
 
         return {
             "name": page_name,
