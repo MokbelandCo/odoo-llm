@@ -371,14 +371,19 @@ class LLMMCPServer(models.Model):
     def _mcp_can_refresh(self, credential=None):
         self.ensure_one()
         if self.auth_scope == "per_user":
+            if not credential:
+                return False
+            snapshot = credential._read_committed_grant()
             return bool(
-                credential
-                and credential.sudo().auth_kind == "oauth"
-                and credential.sudo().refresh_token_enc
+                snapshot.get("exists")
+                and snapshot.get("auth_kind") == "oauth"
+                and snapshot.get("refresh_token_enc")
             )
         return self.auth_type == "oauth"
 
-    def _mcp_auth_failure(self, credential, status, www_authenticate):
+    def _mcp_auth_failure(
+        self, credential, status, www_authenticate, expected_access_cipher=None
+    ):
         """MCPAuthError with reconnect guidance for a 401/403 (private)."""
         self.ensure_one()
         params = parse_www_authenticate(www_authenticate)
@@ -408,7 +413,9 @@ class LLMMCPServer(models.Model):
                 reason + " " + _("An administrator must update the shared credential.")
             )
         if credential and state:
-            credential._mark_rejected(state, reason)
+            credential._mark_rejected(
+                state, reason, expected_access_cipher=expected_access_cipher
+            )
         return MCPAuthError(
             reason + " " + _("Reconnect your account from LLM > My MCP Connections.")
             if state
@@ -462,8 +469,13 @@ class LLMMCPServer(models.Model):
         )
         if not cred:
             raise MCPAuthError(self._not_connected_message())
-        if cred.state != "connected":
-            raise MCPAuthError(cred._reconnect_message())
+        snapshot = cred._read_committed_grant()
+        if not snapshot["exists"]:
+            raise MCPAuthError(self._not_connected_message())
+        if snapshot["state"] != "connected":
+            raise MCPAuthError(
+                cred._reconnect_message(last_error=snapshot.get("last_error"))
+            )
         return cred
 
     # ------------------------------------------------------------------
@@ -1029,13 +1041,12 @@ class LLMMCPServer(models.Model):
         if self.auth_scope == "per_user":
             cred = self._get_user_credential(self._get_mcp_actor())
             try:
-                self._refresh_user_tools(cred)
+                return self._refresh_user_tools(cred)
             except Exception as e:
                 raise UserError(
                     f"Error listing tools from HTTP server {self.name}: "
                     f"{self._mcp_mask(str(e))}"
                 ) from e
-            return cred.tool_ids
 
         if not self.is_connected:
             try:
@@ -1080,12 +1091,28 @@ class LLMMCPServer(models.Model):
         elif self.transport == "internal":
             return self.tool_ids
 
+    def _refresh_user_tools_with_summary(self, credential):
+        """tools/list as ``credential``'s identity, syncing tools safely across isolation."""
+        self.ensure_one()
+        tools = self._get_http_client(credential).list_tools()
+
+        def sync(env):
+            srv = env[self._name].sudo().browse(self.id)
+            cred = env["llm.mcp.user.credential"].sudo().browse(credential.id)
+            summary = srv._update_tools_with_summary(tools, credential=cred)
+            summary["tool_ids"] = cred.tool_ids.ids
+            env.flush_all()
+            return summary
+
+        summary = credential._run_isolated(sync)
+        credential.invalidate_recordset(["tool_ids"])
+        return summary
+
     def _refresh_user_tools(self, credential):
         """tools/list as ``credential``'s identity, and record what it may use."""
         self.ensure_one()
-        tools = self._get_http_client(credential).list_tools()
-        self._update_tools(tools, credential=credential)
-        return credential.sudo().tool_ids
+        summary = self._refresh_user_tools_with_summary(credential)
+        return self.env["llm.tool"].sudo().browse(summary.get("tool_ids") or [])
 
     def _local_tool_name(self, remote_name):
         """Unique llm.tool name for a remote tool of this server."""
@@ -1241,7 +1268,8 @@ class LLMMCPServer(models.Model):
         if credential:
             removed_tools = credential.sudo().tool_ids - seen
             removed = sorted(removed_tools.mapped("name"))
-            credential.sudo().tool_ids = [(6, 0, seen.ids)]
+            if set(credential.sudo().tool_ids.ids) != set(seen.ids):
+                credential.sudo().tool_ids = [(6, 0, seen.ids)]
             self._gc_unlinked_user_tools()
         else:
             stale = Tool.browse([t.id for t in existing.values()]) - seen
@@ -1344,15 +1372,9 @@ class LLMMCPServer(models.Model):
             actor = self._get_mcp_actor()
             cred = self._get_user_credential(actor)
 
-            def allowed(credential):
-                return credential.sudo().tool_ids.filtered(
-                    lambda t: (t.mcp_remote_name or t.name) == tool_name
-                )
-
-            if not allowed(cred):
+            if tool_name not in cred._read_committed_tool_remote_names():
                 self._refresh_user_tools(cred)
-                cred.invalidate_recordset(["tool_ids"])
-                if not allowed(cred):
+                if tool_name not in cred._read_committed_tool_remote_names():
                     return {
                         "error": _(
                             "The tool %(tool)s is not available to your account on "
@@ -1567,8 +1589,8 @@ class LLMMCPServer(models.Model):
                     % server.name,
                 }
             try:
-                tools = server._get_http_client(cred).list_tools()
-                summary = server._update_tools_with_summary(tools, credential=cred)
+                summary = server._refresh_user_tools_with_summary(cred)
+                summary.pop("tool_ids", None)
             except MCPAuthError as exc:
                 return {
                     "status": "authentication_required",

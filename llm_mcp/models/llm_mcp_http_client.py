@@ -91,7 +91,16 @@ class MCPHttpClient:
         self.env = env
         self.server = server
         self.credential = credential
-        self.cache_key = self.cache_key_for(server.id, credential)
+        self._access_token = None
+        self._access_token_cipher = None
+        token_generation = None
+        if credential:
+            snapshot = credential._read_committed_grant()
+            if snapshot.get("exists"):
+                token_generation = snapshot.get("token_generation")
+        self.cache_key = self.cache_key_for(
+            server.id, credential, token_generation=token_generation
+        )
         with self._lock:
             state = self._instances.get(self.cache_key)
             if state is None:
@@ -100,16 +109,21 @@ class MCPHttpClient:
         self.state = state
 
     @staticmethod
-    def cache_key_for(server_id, credential=None):
+    def cache_key_for(server_id, credential=None, token_generation=None):
         if credential:
             cred = credential.sudo()
+            gen = (
+                token_generation
+                if token_generation is not None
+                else cred.token_generation
+            )
             return (
                 "http",
                 server_id,
                 "user",
                 cred.user_id.id,
                 cred.id,
-                cred.token_generation,
+                gen,
             )
         return ("http", server_id, "shared")
 
@@ -161,12 +175,37 @@ class MCPHttpClient:
             headers["Mcp-Session-Id"] = self.state.session_id
         return headers
 
+    def _sync_session_generation(self):
+        """Switch session state if credential token_generation changed (e.g. reprovision)."""
+        if not self.credential:
+            return
+        snapshot = self.credential._read_committed_grant()
+        if not snapshot.get("exists"):
+            return
+        self._access_token_cipher = snapshot.get("access_token_enc")
+        new_key = self.cache_key_for(
+            self.server.id,
+            self.credential,
+            token_generation=snapshot.get("token_generation"),
+        )
+        if new_key != self.cache_key:
+            self.cache_key = new_key
+            with self._lock:
+                state = self._instances.get(new_key)
+                if state is None:
+                    state = _MCPSessionState()
+                    self._instances[new_key] = state
+            self.state = state
+
     def _post(self, payload, allow_auth_retry=True, allow_session_retry=True):
         server = self.server
         url = (server.url or "").strip()
         if not url:
             raise UserError("HTTP MCP server URL is required")
-        access_token = server._mcp_access_token(self.credential)
+        if self._access_token is None:
+            self._access_token = server._mcp_access_token(self.credential)
+            self._sync_session_generation()
+        access_token = self._access_token
         try:
             response = requests.post(
                 url,
@@ -179,22 +218,35 @@ class MCPHttpClient:
 
         www_authenticate = response.headers.get("WWW-Authenticate")
         if response.status_code == 401:
+            failed_cipher = self._access_token_cipher
+            self._access_token = None
             if allow_auth_retry and server._mcp_can_refresh(self.credential):
-                server._mcp_access_token(
+                self._access_token = server._mcp_access_token(
                     self.credential,
                     force_refresh=True,
                     metadata_url=_parse_www_authenticate_resource_metadata(
                         www_authenticate
                     ),
                 )
+                self._sync_session_generation()
                 return self._post(
                     payload,
                     allow_auth_retry=False,
                     allow_session_retry=allow_session_retry,
                 )
-            raise server._mcp_auth_failure(self.credential, 401, www_authenticate)
+            raise server._mcp_auth_failure(
+                self.credential,
+                401,
+                www_authenticate,
+                expected_access_cipher=failed_cipher,
+            )
         if response.status_code == 403:
-            raise server._mcp_auth_failure(self.credential, 403, www_authenticate)
+            raise server._mcp_auth_failure(
+                self.credential,
+                403,
+                www_authenticate,
+                expected_access_cipher=self._access_token_cipher,
+            )
         if (
             response.status_code == 404
             and self.state.session_id

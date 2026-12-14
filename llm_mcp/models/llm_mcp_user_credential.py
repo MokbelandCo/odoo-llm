@@ -5,7 +5,7 @@ import psycopg2
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
-from odoo.modules import module as odoo_module
+from odoo.sql_db import TestCursor
 
 from .llm_mcp_http_client import (
     MCPAuthError,
@@ -130,8 +130,13 @@ class LLMMCPUserCredential(models.Model):
     def _decrypt(self, field_name):
         self.ensure_one()
         cred = self.sudo()
+        return self._decrypt_ciphertext(cred[field_name])
+
+    def _decrypt_ciphertext(self, ciphertext):
+        self.ensure_one()
+        cred = self.sudo()
         return decrypt_secret(
-            self.env, cred[field_name], self._aad(cred.server_id.id, cred.user_id.id)
+            self.env, ciphertext, self._aad(cred.server_id.id, cred.user_id.id)
         )
 
     @api.model
@@ -232,14 +237,72 @@ class LLMMCPUserCredential(models.Model):
     # Token use and refresh
     # ------------------------------------------------------------------
 
-    def _reconnect_message(self):
+    def _reconnect_message(self, last_error=None):
         self.ensure_one()
         cred = self.sudo()
-        reason = cred.last_error or _("The connection is no longer valid.")
+        reason = last_error or cred.last_error or _("The connection is no longer valid.")
         return _(
             '%(reason)s Reconnect your account to the MCP server "%(server)s" '
             "from LLM > My MCP Connections."
         ) % {"reason": reason, "server": cred.server_id.name}
+
+    def _use_savepoint(self):
+        written_here = set(self.ids) & self._written_in_transaction(self.env.cr)
+        return isinstance(self.env.cr, TestCursor) or bool(written_here)
+
+    @staticmethod
+    def _is_expiry_fresh(token_expiry):
+        return not token_expiry or token_expiry > fields.Datetime.now() + EXPIRY_SKEW
+
+    def _read_committed_grant(self):
+        """Read authoritative committed grant fields, bypassing REPEATABLE READ."""
+        self.ensure_one()
+        query = (
+            "SELECT state, auth_kind, access_token_enc, refresh_token_enc, "
+            "       token_expiry, token_generation, last_error "
+            "  FROM llm_mcp_user_credential WHERE id = %s"
+        )
+        if self._use_savepoint():
+            self.flush_recordset()
+            self.env.cr.execute(query, [self.id])
+            row = self.env.cr.fetchone()
+        else:
+            with self.env.registry.cursor() as cr:
+                cr.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                cr.execute(query, [self.id])
+                row = cr.fetchone()
+        if not row:
+            return {"exists": False}
+        return {
+            "exists": True,
+            "state": row[0],
+            "auth_kind": row[1],
+            "access_token_enc": row[2],
+            "refresh_token_enc": row[3],
+            "token_expiry": row[4],
+            "token_generation": row[5],
+            "last_error": row[6],
+        }
+
+    def _read_committed_tool_remote_names(self):
+        """Authoritative remote tool names authorized for this credential."""
+        self.ensure_one()
+        query = (
+            "SELECT COALESCE(t.mcp_remote_name, t.name) "
+            "  FROM llm_mcp_credential_tool_rel rel "
+            "  JOIN llm_tool t ON t.id = rel.tool_id "
+            " WHERE rel.credential_id = %s"
+        )
+        if self._use_savepoint():
+            self.env.flush_all()
+            self.env.cr.execute(query, [self.id])
+            rows = self.env.cr.fetchall()
+        else:
+            with self.env.registry.cursor() as cr:
+                cr.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                cr.execute(query, [self.id])
+                rows = cr.fetchall()
+        return {row[0] for row in rows if row[0]}
 
     def _run_isolated(self, func):
         """Run ``func(env)`` so its writes commit on their own.
@@ -248,16 +311,16 @@ class LLMMCPUserCredential(models.Model):
         rollback of the caller's transaction would disconnect the user. When
         the caller's own transaction wrote the row (it just stored the grant),
         a second connection would wait on that row forever, so ``func`` runs
-        in a savepoint of the caller instead. Tests share one transaction and
-        always use the savepoint.
+        in a savepoint of the caller instead. TransactionCase shares one
+        TestCursor and also uses the savepoint, while real independent cursors
+        always exercise the production isolated-cursor path.
 
         The separate transaction is READ COMMITTED, so a worker that waited
         on ``FOR UPDATE`` while another one committed a refresh reads the new
         token instead of failing. A serialization failure is still retried in
         a new transaction.
         """
-        written_here = set(self.ids) & self._written_in_transaction(self.env.cr)
-        if odoo_module.current_test or written_here:
+        if self._use_savepoint():
             with self.env.cr.savepoint():
                 return func(self.env)
         for attempt in range(1, ISOLATED_ATTEMPTS + 1):
@@ -279,8 +342,13 @@ class LLMMCPUserCredential(models.Model):
 
     @staticmethod
     def _written_in_transaction(cr):
-        """Credential ids this transaction created or wrote (not committed yet)."""
-        return cr.precommit.data.setdefault("llm_mcp.written_credential_ids", set())
+        """Credential ids this transaction created or wrote (not committed yet).
+
+        Stored in ``postcommit.data`` (not ``precommit.data``) so flushing inside
+        a savepoint does not lose track of rows still uncommitted in ``cr``.
+        Cleared automatically on ``cr.commit()`` and ``cr.rollback()``.
+        """
+        return cr.postcommit.data.setdefault("llm_mcp.written_credential_ids", set())
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -295,54 +363,86 @@ class LLMMCPUserCredential(models.Model):
     def _get_access_token(self, force_refresh=False):
         """Plain access token for this grant (private). Raises MCPAuthError."""
         self.ensure_one()
-        cred = self.sudo()
-        if cred.state != "connected":
-            raise MCPAuthError(self._reconnect_message())
-        token = self._decrypt("access_token_enc")
-        if cred.auth_kind == "bearer":
+        snapshot = self._read_committed_grant()
+        if not snapshot["exists"] or snapshot["state"] != "connected":
+            raise MCPAuthError(
+                self._reconnect_message(last_error=snapshot.get("last_error"))
+            )
+        token = self._decrypt_ciphertext(snapshot["access_token_enc"])
+        if snapshot["auth_kind"] == "bearer":
             if not token:
-                raise MCPAuthError(self._reconnect_message())
+                raise MCPAuthError(
+                    self._reconnect_message(last_error=snapshot.get("last_error"))
+                )
             return token
         fresh = (
             token
             and not force_refresh
-            and (
-                not cred.token_expiry
-                or cred.token_expiry > fields.Datetime.now() + EXPIRY_SKEW
-            )
+            and self._is_expiry_fresh(snapshot["token_expiry"])
         )
         if fresh:
             return token
-        return self._refresh_access_token(cred.access_token_enc)
+        return self._refresh_access_token(
+            snapshot["access_token_enc"], force_refresh=force_refresh
+        )
 
-    def _refresh_access_token(self, seen_access_cipher):
+    def _refresh_access_token(self, seen_access_cipher, force_refresh=False):
         """Refresh this user's OAuth token under a row lock (private).
 
         ``SELECT ... FOR UPDATE`` serializes refreshers of the same grant
         across workers. A worker that waited sees a different access-token
-        ciphertext and reuses the token the first worker obtained instead of
-        spending the (possibly rotated) refresh token again. Only this row is
-        locked; other users' grants refresh independently.
+        ciphertext (with a fresh expiry) and reuses the token the first worker
+        obtained instead of spending the (possibly rotated) refresh token again.
+        Only this row is locked; other users' grants refresh independently.
         """
         self.ensure_one()
         self.flush_recordset()
 
         def refresh(env):
             env.cr.execute(
-                "SELECT access_token_enc, refresh_token_enc, state "
+                "SELECT access_token_enc, refresh_token_enc, state, "
+                "       token_expiry, token_generation "
                 "FROM llm_mcp_user_credential WHERE id = %s FOR UPDATE",
                 [self.id],
             )
             row = env.cr.fetchone()
             cred = env[self._name].sudo().browse(self.id)
+            cred.invalidate_recordset()
             if not row or row[2] != "connected":
+                _logger.info(
+                    "MCP credential id=%s outcome=not_connected state=%s",
+                    self.id,
+                    row[2] if row else "missing",
+                )
                 return None, _("Your MCP connection was removed or needs reconnecting.")
-            if row[0] and row[0] != seen_access_cipher:
-                return cred._decrypt("access_token_enc"), None
-            refresh_token = cred._decrypt("refresh_token_enc")
+            (
+                current_access_enc,
+                current_refresh_enc,
+                _state,
+                current_expiry,
+                current_gen,
+            ) = row
+            if current_access_enc and self._is_expiry_fresh(current_expiry) and (
+                current_access_enc != seen_access_cipher or not force_refresh
+            ):
+                reused = cred._decrypt_ciphertext(current_access_enc)
+                if reused:
+                    _logger.info(
+                        "MCP credential id=%s gen=%s outcome=reused_fresh_grant",
+                        self.id,
+                        current_gen,
+                    )
+                    return reused, None
+            refresh_token = cred._decrypt_ciphertext(current_refresh_enc)
             if not refresh_token:
                 failure = _("Your MCP access token expired.")
                 cred._set_needs_reconnect("expired", failure)
+                env.flush_all()
+                _logger.info(
+                    "MCP credential id=%s gen=%s outcome=missing_refresh_token",
+                    self.id,
+                    current_gen,
+                )
                 return None, failure
             try:
                 payload = cred.server_id._oauth_refresh_request(refresh_token)
@@ -353,13 +453,42 @@ class LLMMCPUserCredential(models.Model):
                         "(expired or revoked)."
                     )
                     cred._set_needs_reconnect("expired", failure)
+                    env.flush_all()
+                    _logger.info(
+                        "MCP credential id=%s gen=%s outcome=refresh_rejected error=%s status=%s",
+                        self.id,
+                        current_gen,
+                        exc.error or "unknown",
+                        exc.status or 0,
+                    )
                     return None, failure
+                _logger.info(
+                    "MCP credential id=%s gen=%s outcome=refresh_oauth_error error=%s status=%s",
+                    self.id,
+                    current_gen,
+                    exc.error or "unknown",
+                    exc.status or 0,
+                )
                 return None, str(exc)
             except UserError as exc:
+                _logger.info(
+                    "MCP credential id=%s gen=%s outcome=refresh_transport_error",
+                    self.id,
+                    current_gen,
+                )
                 return None, str(exc)
             if not payload.get("access_token"):
                 return None, _("The token endpoint returned no access token.")
-            cred.write(cred._token_vals(cred.server_id, cred.user_id, payload))
+            vals = cred._token_vals(cred.server_id, cred.user_id, payload)
+            vals.update({"state": "connected", "last_error": False})
+            cred.write(vals)
+            env.flush_all()
+            _logger.info(
+                "MCP credential id=%s gen=%s outcome=refreshed rotated_refresh=%s",
+                self.id,
+                current_gen,
+                bool(payload.get("refresh_token")),
+            )
             return payload["access_token"], None
 
         token, failure = self._run_isolated(refresh)
@@ -388,17 +517,46 @@ class LLMMCPUserCredential(models.Model):
         for cred in self.sudo():
             MCPHttpClient.discard_user(cred.server_id.id, cred.user_id.id)
 
-    def _mark_rejected(self, state, message, clear_tokens=False):
-        """Persist a 401/403 outcome even if the caller's transaction rolls back."""
+    def _mark_rejected(
+        self, state, message, clear_tokens=False, expected_access_cipher=None
+    ):
+        """Persist a 401/403 outcome even if the caller's transaction rolls back.
+
+        When ``expected_access_cipher`` is supplied and another worker has
+        already rotated or reprovisioned the grant to a newer connected token,
+        leave the newer valid grant intact.
+        """
         self.ensure_one()
         self.flush_recordset()
-        self._run_isolated(
-            lambda env: (
-                env[self._name]
-                .browse(self.id)
-                ._set_needs_reconnect(state, message, clear_tokens=clear_tokens)
+
+        def mark(env):
+            env.cr.execute(
+                "SELECT access_token_enc, state, token_generation "
+                "FROM llm_mcp_user_credential WHERE id = %s FOR UPDATE",
+                [self.id],
             )
-        )
+            row = env.cr.fetchone()
+            if not row:
+                return
+            current_access_enc, current_state, current_gen = row
+            if (
+                expected_access_cipher
+                and current_state == "connected"
+                and current_access_enc
+                and current_access_enc != expected_access_cipher
+            ):
+                _logger.info(
+                    "MCP credential id=%s gen=%s outcome=skip_stale_rejection",
+                    self.id,
+                    current_gen,
+                )
+                return
+            cred = env[self._name].browse(self.id)
+            cred.invalidate_recordset()
+            cred._set_needs_reconnect(state, message, clear_tokens=clear_tokens)
+            env.flush_all()
+
+        self._run_isolated(mark)
         self.invalidate_recordset()
 
     # ------------------------------------------------------------------
