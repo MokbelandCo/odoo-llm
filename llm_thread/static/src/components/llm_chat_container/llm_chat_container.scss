@@ -8,6 +8,28 @@
       "core-footer" !important;
   }
 
+  // Keep the compact/normal stop button strictly circular and vertically centered
+  // beside the microphone and composer toolbar controls (no flex stretching).
+  .o-mail-Composer .o-mail-Composer-send.o-llm-composer-stop.rounded-circle {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    margin: 0 0.375rem 0 0.125rem;
+    align-self: center;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+
+    .fa-stop {
+      font-size: 0.75rem;
+      line-height: 1;
+    }
+  }
+
   .o-llm-sidebar {
     flex-shrink: 0; // Prevent shrinking
     min-width: 48px; // Minimum width when collapsed
