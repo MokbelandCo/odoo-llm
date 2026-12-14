@@ -1,7 +1,7 @@
 /** @odoo-module **/
 
 import { _t } from "@web/core/l10n/translation";
-import { Component, onWillUnmount, useState } from "@odoo/owl";
+import { Component, onWillUnmount, onWillUpdateProps, useState } from "@odoo/owl";
 import { useService } from "@web/core/utils/hooks";
 
 /**
@@ -14,6 +14,8 @@ export class LLMVoiceComposer extends Component {
     threadId: { type: Number },
     composer: { type: Object },
     mediaCapabilities: { type: Object, optional: true },
+    voiceState: { type: Object, optional: true },
+    voiceControl: { type: Object, optional: true },
   };
 
   setup() {
@@ -26,13 +28,40 @@ export class LLMVoiceComposer extends Component {
       objectUrl: null,
       durationMs: 0,
       canAnalyze: false,
+      canRetry: false,
     });
     this._mediaRecorder = null;
     this._mediaStream = null;
     this._chunks = [];
     this._startedAt = 0;
     this._tickTimer = null;
-    onWillUnmount(() => this._cleanupCapture({ revokeUrl: true }));
+    this._captureToken = 0;
+    this._unsentAttachmentId = null;
+    this._transcribedAttachmentId = null;
+
+    if (this.props.voiceControl) {
+      this.props.voiceControl.resetAfterSend = (sentAttachmentIds) =>
+        this.resetAfterSend(sentAttachmentIds);
+    }
+
+    onWillUpdateProps((nextProps) => {
+      if (nextProps.voiceControl && nextProps.voiceControl !== this.props.voiceControl) {
+        nextProps.voiceControl.resetAfterSend = (sentAttachmentIds) =>
+          this.resetAfterSend(sentAttachmentIds);
+      }
+      if (nextProps.threadId !== this.props.threadId) {
+        this._resetLocalState({ unlinkUnsent: false });
+      }
+    });
+
+    onWillUnmount(() => {
+      if (this.props.voiceControl) {
+        this.props.voiceControl.resetAfterSend = null;
+      }
+      this._captureToken += 1;
+      this._setBusy(false);
+      this._cleanupCapture({ revokeUrl: true });
+    });
   }
 
   get isBusy() {
@@ -40,26 +69,107 @@ export class LLMVoiceComposer extends Component {
   }
 
   get showAnalyze() {
-    return Boolean(this.props.mediaCapabilities?.direct_audio_chat);
+    return Boolean(
+      this.props.mediaCapabilities?.direct_audio_chat &&
+        this.props.mediaCapabilities?.chat_endpoint !== "responses"
+    );
+  }
+
+  _setPhase(phase) {
+    this.state.phase = phase;
+    this._setBusy(["recording", "uploading", "transcribing"].includes(phase));
+  }
+
+  _setBusy(busy) {
+    if (this.props.voiceState) {
+      this.props.voiceState.busy = Boolean(busy);
+    }
+  }
+
+  resetAfterSend(sentAttachmentIds = null) {
+    if (
+      sentAttachmentIds &&
+      this._unsentAttachmentId &&
+      !sentAttachmentIds.includes(this._unsentAttachmentId)
+    ) {
+      return;
+    }
+    // Keep sent original recording on the server for playback/audit; clear local UI only.
+    this._resetLocalState({ unlinkUnsent: false });
+  }
+
+  _resetLocalState({ unlinkUnsent = false } = {}) {
+    this._captureToken += 1;
+    const unsentId = this._unsentAttachmentId;
+    this._unsentAttachmentId = null;
+    this._transcribedAttachmentId = null;
+    this._cleanupCapture({ revokeUrl: true });
+    this._setPhase("idle");
+    this.state.error = null;
+    this.state.durationMs = 0;
+    this.state.canRetry = false;
+    if (unlinkUnsent && unsentId) {
+      this._removeComposerAttachment(unsentId);
+      this._unlinkAttachmentQuietly(unsentId);
+    }
+  }
+
+  _removeComposerAttachment(attachmentId) {
+    const list = this.props.composer?.attachments;
+    if (!list || !attachmentId) {
+      return;
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]?.id === attachmentId) {
+        list.splice(i, 1);
+      }
+    }
+  }
+
+  async _unlinkAttachmentQuietly(attachmentId) {
+    if (!attachmentId) {
+      return;
+    }
+    try {
+      await this.orm.call("ir.attachment", "unlink", [[attachmentId]]);
+    } catch (_error) {
+      // Attachment may already be deleted or linked.
+    }
   }
 
   async startRecording() {
     if (this.isBusy) {
       return;
     }
+    // Replace any previous unsent recording cleanly without touching other attachments or typed text.
+    if (this._unsentAttachmentId) {
+      const previousId = this._unsentAttachmentId;
+      this._unsentAttachmentId = null;
+      this._transcribedAttachmentId = null;
+      this._removeComposerAttachment(previousId);
+      this._unlinkAttachmentQuietly(previousId);
+    }
+    const token = ++this._captureToken;
     this.state.error = null;
+    this.state.canRetry = false;
     this._cleanupCapture({ revokeUrl: true });
+
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      this.state.phase = "error";
+      this._setPhase("error");
       this.state.error = _t(
         "This browser does not support microphone recording. Type your message or use a supported browser."
       );
       return;
     }
+
+    let stream;
     try {
-      this._mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (error) {
-      this.state.phase = "error";
+      if (token !== this._captureToken) {
+        return;
+      }
+      this._setPhase("error");
       if (error?.name === "NotAllowedError" || error?.name === "PermissionDeniedError") {
         this.state.error = _t(
           "Microphone permission was denied. Allow the microphone, then try again. Your typed draft was kept."
@@ -74,6 +184,14 @@ export class LLMVoiceComposer extends Component {
       return;
     }
 
+    if (token !== this._captureToken) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      return;
+    }
+    this._mediaStream = stream;
+
     const mimeType = this._preferredMimeType();
     try {
       this._mediaRecorder = mimeType
@@ -81,7 +199,7 @@ export class LLMVoiceComposer extends Component {
         : new MediaRecorder(this._mediaStream);
     } catch (error) {
       this._cleanupCapture({ revokeUrl: true });
-      this.state.phase = "error";
+      this._setPhase("error");
       this.state.error =
         _t("Could not start the recorder.") +
         (error?.message ? ` ${error.message}` : "");
@@ -90,14 +208,14 @@ export class LLMVoiceComposer extends Component {
 
     this._chunks = [];
     this._mediaRecorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0) {
+      if (token === this._captureToken && event.data && event.data.size > 0) {
         this._chunks.push(event.data);
       }
     };
-    this._mediaRecorder.onstop = () => this._onRecorderStop();
+    this._mediaRecorder.onstop = () => this._onRecorderStop(token);
     this._startedAt = Date.now();
     this.state.durationMs = 0;
-    this.state.phase = "recording";
+    this._setPhase("recording");
     this._tickTimer = setInterval(() => {
       this.state.durationMs = Date.now() - this._startedAt;
     }, 200);
@@ -117,48 +235,100 @@ export class LLMVoiceComposer extends Component {
   }
 
   discardRecording() {
-    this._cleanupCapture({ revokeUrl: true });
-    this.state.phase = "idle";
-    this.state.error = null;
-    this.state.durationMs = 0;
+    this._resetLocalState({ unlinkUnsent: true });
   }
 
-  async _onRecorderStop() {
+  async _onRecorderStop(token) {
     const mimeType = this._mediaRecorder?.mimeType || this._preferredMimeType() || "audio/webm";
     this._stopTracks();
     const blob = new Blob(this._chunks, { type: mimeType });
     this._chunks = [];
     this._mediaRecorder = null;
+
+    if (token !== this._captureToken) {
+      return;
+    }
     if (!blob.size) {
-      this.state.phase = "error";
+      this._setPhase("error");
       this.state.error = _t("The recording was empty. Hold the record button a moment longer.");
       return;
     }
+
+    const targetThreadId = this.props.threadId;
     this.state.objectUrl = URL.createObjectURL(blob);
-    this.state.phase = "uploading";
+    this._setPhase("uploading");
+    this.state.canRetry = false;
+
+    let attachmentId = null;
     try {
-      const attachmentId = await this._uploadBlob(blob, mimeType);
-      this.state.phase = "transcribing";
-      const result = await this.llmStore.transcribeVoiceNote(this.props.threadId, attachmentId);
+      attachmentId = await this._uploadBlob(blob, mimeType, targetThreadId);
+    } catch (error) {
+      if (token !== this._captureToken || this.props.threadId !== targetThreadId) {
+        return;
+      }
+      this._setPhase("error");
+      this.state.error =
+        error?.data?.message ||
+        error?.message ||
+        _t("Upload failed. Your typed draft was kept.");
+      return;
+    }
+
+    if (token !== this._captureToken || this.props.threadId !== targetThreadId) {
+      this._unlinkAttachmentQuietly(attachmentId);
+      return;
+    }
+
+    this._unsentAttachmentId = attachmentId;
+    this._attachToComposer(attachmentId, blob, mimeType);
+    await this._runTranscription(attachmentId, targetThreadId, token);
+  }
+
+  async retryTranscription() {
+    if (this.isBusy || !this._unsentAttachmentId) {
+      return;
+    }
+    const token = ++this._captureToken;
+    this.state.error = null;
+    this.state.canRetry = false;
+    await this._runTranscription(this._unsentAttachmentId, this.props.threadId, token);
+  }
+
+  async _runTranscription(attachmentId, targetThreadId, token) {
+    this._setPhase("transcribing");
+    try {
+      const result = await this.llmStore.transcribeVoiceNote(targetThreadId, attachmentId);
+      if (token !== this._captureToken || this.props.threadId !== targetThreadId) {
+        return;
+      }
       const transcript = (result?.text || "").trim();
       if (!transcript) {
-        this.state.phase = "error";
+        this._setPhase("error");
+        this.state.canRetry = true;
         this.state.error = _t(
-          "Speech-to-text returned an empty transcript. Edit the draft or discard and record again."
+          "Speech-to-text returned an empty transcript. Retry, edit the draft, or discard and record again."
         );
         return;
       }
-      this._appendTranscript(transcript);
-      this.state.phase = "preview";
+      if (this._transcribedAttachmentId !== attachmentId) {
+        this._appendTranscript(transcript);
+        this._transcribedAttachmentId = attachmentId;
+      }
+      this._setPhase("preview");
+      this.state.canRetry = false;
       this.notification.add(_t("Transcript ready — review and edit before sending."), {
         type: "info",
       });
     } catch (error) {
-      this.state.phase = "error";
+      if (token !== this._captureToken || this.props.threadId !== targetThreadId) {
+        return;
+      }
+      this._setPhase("error");
+      this.state.canRetry = true;
       this.state.error =
         error?.data?.message ||
         error?.message ||
-        _t("Transcription failed. Your typed draft was kept.");
+        _t("Transcription failed. Your typed draft and recording were kept.");
     }
   }
 
@@ -166,13 +336,11 @@ export class LLMVoiceComposer extends Component {
     if (!this.showAnalyze || !this.state.objectUrl) {
       return;
     }
-    // Re-fetch is not needed: user already has a dictation-marked attachment
-    // from the last upload in the composer attachments list. Prefer marking
-    // the latest audio attachment on the composer.
     const attachments = this.props.composer.attachments || [];
-    const audio = [...attachments].reverse().find((att) =>
-      (att.mimetype || "").startsWith("audio/")
-    );
+    const audio =
+      (this._unsentAttachmentId &&
+        attachments.find((att) => att.id === this._unsentAttachmentId)) ||
+      [...attachments].reverse().find((att) => (att.mimetype || "").startsWith("audio/"));
     if (!audio) {
       this.notification.add(_t("Record audio first, then choose Analyze audio."), {
         type: "warning",
@@ -185,7 +353,7 @@ export class LLMVoiceComposer extends Component {
         _t("Audio marked for analysis. Add optional text, then send."),
         { type: "info" }
       );
-      this.state.phase = "idle";
+      this._resetLocalState({ unlinkUnsent: false });
     } catch (error) {
       this.notification.add(
         error?.data?.message || error?.message || _t("Could not enable audio analysis."),
@@ -202,7 +370,24 @@ export class LLMVoiceComposer extends Component {
     composer.textInputContent = `${current}${separator}${transcript}`;
   }
 
-  async _uploadBlob(blob, mimeType) {
+  _attachToComposer(id, blob, mimeType) {
+    if (!this.props.composer?.attachments) {
+      return;
+    }
+    if (this.props.composer.attachments.some((att) => att.id === id)) {
+      return;
+    }
+    const cleanMime = mimeType.split(";")[0];
+    const extension = (cleanMime.split("/")[1] || "webm").split(";")[0];
+    this.props.composer.attachments.push({
+      id,
+      name: this._lastUploadedName || `voice-note.${extension}`,
+      mimetype: cleanMime,
+      size: blob.size,
+    });
+  }
+
+  async _uploadBlob(blob, mimeType, threadId) {
     const buffer = await blob.arrayBuffer();
     const bytes = new Uint8Array(buffer);
     let binary = "";
@@ -211,29 +396,21 @@ export class LLMVoiceComposer extends Component {
       binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
     }
     const datas = btoa(binary);
-    const extension = (mimeType.split("/")[1] || "webm").split(";")[0];
+    const cleanMime = mimeType.split(";")[0];
+    const extension = (cleanMime.split("/")[1] || "webm").split(";")[0];
     const name = `voice-note-${Date.now()}.${extension}`;
+    this._lastUploadedName = name;
     const attachmentId = await this.orm.call("ir.attachment", "create", [
       {
         name,
         datas,
-        mimetype: mimeType.split(";")[0],
+        mimetype: cleanMime,
         res_model: "llm.thread",
-        res_id: this.props.threadId,
+        res_id: threadId,
         description: "llm_media_role=dictation",
       },
     ]);
-    const id = Array.isArray(attachmentId) ? attachmentId[0] : attachmentId;
-    // Surface in the stock composer attachment list for preview/send.
-    if (this.props.composer.attachments) {
-      this.props.composer.attachments.push({
-        id,
-        name,
-        mimetype: mimeType.split(";")[0],
-        size: blob.size,
-      });
-    }
-    return id;
+    return Array.isArray(attachmentId) ? attachmentId[0] : attachmentId;
   }
 
   _preferredMimeType() {

@@ -199,21 +199,58 @@ export const llmStoreService = {
         return thread || null;
       },
 
-      async sendLLMMessage(threadId, content, attachmentIds = []) {
-        if (!threadId || (!content?.trim() && attachmentIds.length === 0)) {
-          return;
+      _settleUserPostAck(threadId, result) {
+        const pending = this._pendingUserPostAcks?.get(threadId);
+        if (pending) {
+          this._pendingUserPostAcks.delete(threadId);
+          pending.resolve(result);
         }
+      },
+
+      async sendLLMMessage(threadId, content, attachmentIds = [], options = {}) {
+        if (!threadId || (!content?.trim() && attachmentIds.length === 0)) {
+          return { posted: false };
+        }
+        if (!this._pendingUserPostAcks) {
+          this._pendingUserPostAcks = new Map();
+        }
+        // Close any previous stream before registering the new post ack
+        this.stopStreaming(threadId);
+
+        const ackPromise = new Promise((resolve) => {
+          this._pendingUserPostAcks.set(threadId, { resolve });
+        });
 
         try {
-          await this.startLLMStreaming(threadId, content, attachmentIds);
+          const startResult = await this.startLLMStreaming(
+            threadId,
+            content,
+            attachmentIds,
+            options
+          );
+          if (startResult && typeof startResult.posted === "boolean") {
+            this._settleUserPostAck(threadId, startResult);
+            return startResult;
+          }
+          // If a subclass/patch overrode startLLMStreaming without returning an ack
+          // (e.g. mh_llm_client_tools), wait for handleStreamMessage / stopStreaming.
+          if (!this.eventSources.has(threadId) && this._pendingUserPostAcks.has(threadId)) {
+            this._settleUserPostAck(threadId, { posted: false, error: "stream_not_started" });
+          }
+          return await ackPromise;
         } catch (error) {
           console.error("Error sending LLM message:", error);
+          this._settleUserPostAck(threadId, {
+            posted: false,
+            error: error?.message || String(error),
+          });
           notification.add(
             _t(
               "Could not send your message. Please check your connection and try again."
             ),
             { type: "danger" }
           );
+          return { posted: false, error: error?.message || String(error) };
         }
       },
 
@@ -236,47 +273,76 @@ export const llmStoreService = {
         this.stopStreaming(threadId);
 
         this.streamingThreads.add(threadId);
+        const expectsUserPost = Boolean(message?.trim() || (attachmentIds && attachmentIds.length > 0));
 
-        try {
-          const params = this.generateStreamParams(threadId, message, attachmentIds);
-          const eventSource = new EventSource(`/llm/thread/generate?${params}`);
-
-          this.eventSources.set(threadId, eventSource);
-
-          eventSource.onmessage = (event) => {
-            const data = JSON.parse(event.data);
-            this.handleStreamMessage(threadId, data);
+        return new Promise((resolve) => {
+          let settled = false;
+          const settle = (value) => {
+            if (!settled) {
+              settled = true;
+              resolve(value);
+            }
           };
 
-          eventSource.onerror = (error) => {
-            console.error("EventSource error:", error);
+          try {
+            const params = this.generateStreamParams(threadId, message, attachmentIds);
+            const eventSource = new EventSource(`/llm/thread/generate?${params}`);
+            eventSource._llmSettlePost = settle;
+
+            this.eventSources.set(threadId, eventSource);
+
+            eventSource.onmessage = (event) => {
+              const data = JSON.parse(event.data);
+              if (
+                expectsUserPost &&
+                data.type === "message_create" &&
+                data.message?.llm_role === "user"
+              ) {
+                settle({ posted: true, message: data.message });
+              } else if (data.type === "error") {
+                settle({ posted: false, error: data.error || null });
+              } else if (data.type === "done") {
+                settle({ posted: !expectsUserPost });
+              }
+              this.handleStreamMessage(threadId, data);
+            };
+
+            eventSource.onerror = (error) => {
+              console.error("EventSource error:", error);
+              settle({ posted: false, error: "connection_error" });
+              this.stopStreaming(threadId);
+              notification.add(
+                _t(
+                  "Lost connection to AI service. Please try sending your message again."
+                ),
+                {
+                  type: "danger",
+                }
+              );
+            };
+          } catch (error) {
+            console.error("Error starting stream:", error);
+            settle({ posted: false, error: error?.message || String(error) });
             this.stopStreaming(threadId);
             notification.add(
               _t(
-                "Lost connection to AI service. Please try sending your message again."
+                "Could not start AI response. Please check your connection and try again."
               ),
-              {
-                type: "danger",
-              }
+              { type: "danger" }
             );
-          };
-        } catch (error) {
-          console.error("Error starting stream:", error);
-          this.stopStreaming(threadId);
-          notification.add(
-            _t(
-              "Could not start AI response. Please check your connection and try again."
-            ),
-            { type: "danger" }
-          );
-        }
+          }
+        });
       },
 
       stopStreaming(threadId) {
         const eventSource = this.eventSources.get(threadId);
         if (eventSource) {
+          if (typeof eventSource._llmSettlePost === "function") {
+            eventSource._llmSettlePost({ posted: false, error: "stopped" });
+          }
           eventSource.close();
           this.eventSources.delete(threadId);
+          this._settleUserPostAck(threadId, { posted: false, error: "stopped" });
         }
         this.streamingThreads.delete(threadId);
       },
@@ -284,6 +350,9 @@ export const llmStoreService = {
       handleStreamMessage(threadId, data) {
         switch (data.type) {
           case "message_create": {
+            if (data.message?.llm_role === "user") {
+              this._settleUserPostAck(threadId, { posted: true, message: data.message });
+            }
             const createdMessage = this.insertMailMessage(data.message);
 
             // Add message to the correct thread's messages collection (not the active thread)
@@ -308,6 +377,7 @@ export const llmStoreService = {
 
           case "error":
             console.error("Stream error:", data.error);
+            this._settleUserPostAck(threadId, { posted: false, error: data.error || "stream_error" });
             this.stopStreaming(threadId);
             notification.add(data.error || _t("AI response error"), {
               type: "danger",
@@ -315,6 +385,7 @@ export const llmStoreService = {
             break;
 
           case "done":
+            this._settleUserPostAck(threadId, { posted: false, error: "done_without_user_post" });
             this.stopStreaming(threadId);
             break;
 

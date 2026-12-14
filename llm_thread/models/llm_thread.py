@@ -12,12 +12,16 @@ from psycopg2 import OperationalError
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
 
-from odoo.addons.llm.models.llm_media_capabilities import mark_attachment_media_role
+from odoo.addons.llm.models.llm_media_capabilities import (
+    attachment_media_role,
+    mark_attachment_media_role,
+)
 from odoo.addons.llm.models.llm_transcription import LLMTranscriptionError
 from odoo.addons.llm.models.mail_message import (
     AUDIO_MIMETYPES,
     IMAGE_MIMETYPES,
     PDF_MIMETYPES,
+    SUPPORTED_IMAGE_MIMETYPES,
     TEXT_MIMETYPES,
 )
 from odoo.tools import html2plaintext
@@ -565,6 +569,10 @@ class LLMThread(models.Model):
             last_message = False
             if user_message_body or attachment_ids:
                 validated_ids = self._validate_chat_attachments(attachment_ids or [])
+                if validated_ids:
+                    user_message_body = self._transcribe_incoming_audio_attachments(
+                        validated_ids, user_message_body
+                    )
                 post_kwargs = {
                     "body": user_message_body or "",
                     "llm_role": "user",
@@ -582,17 +590,34 @@ class LLMThread(models.Model):
                 if last_message.attachment_ids:
                     unsupported = self._check_unsupported_attachments(last_message)
                     if unsupported:
-                        # Mark the user message as error (excluded from LLM context)
-                        last_message.write({"is_error": True})
-                        # Show warning and return - don't call LLM
+                        has_valid_attachment = len(unsupported) < len(
+                            last_message.attachment_ids
+                        )
+                        if not has_valid_attachment:
+                            # Mark the user message as error (excluded from LLM context)
+                            last_message.write({"is_error": True})
+                            # Show warning and return - don't call LLM
+                            yield from self._handle_unsupported_attachments(unsupported)
+                            return last_message
+                        # Mixed multipart turn: surface per-file warning to the user
+                        # and continue so valid attachments + explicit per-file status
+                        # reach the model.
                         yield from self._handle_unsupported_attachments(unsupported)
-                        return last_message
 
             # Always validate the full context (covers mid-thread model switches).
             context_unsupported = self._check_unsupported_attachments()
             if context_unsupported:
-                yield from self._handle_unsupported_attachments(context_unsupported)
-                return last_message
+                # Filter out issues already surfaced on the current mixed-multipart turn
+                if last_message and last_message.attachment_ids and not last_message.is_error:
+                    current_att_ids = set(last_message.attachment_ids.ids)
+                    context_unsupported = [
+                        item
+                        for item in context_unsupported
+                        if item.get("attachment_id") not in current_att_ids
+                    ]
+                if context_unsupported:
+                    yield from self._handle_unsupported_attachments(context_unsupported)
+                    return last_message
 
             last_message = yield from self.generate_messages(last_message)
             return last_message
@@ -735,14 +760,14 @@ class LLMThread(models.Model):
                     % {"name": att.name or att.id}
                 )
 
-            mimetype = att.mimetype or ""
-            if mimetype in IMAGE_MIMETYPES:
+            mimetype = (att.mimetype or "").lower().split(";")[0].strip()
+            if mimetype in SUPPORTED_IMAGE_MIMETYPES or mimetype.startswith("image/"):
                 kind = "image"
             elif mimetype in PDF_MIMETYPES:
                 kind = "pdf"
-            elif mimetype in TEXT_MIMETYPES:
+            elif mimetype in TEXT_MIMETYPES or mimetype.startswith("text/"):
                 kind = "text"
-            elif mimetype in AUDIO_MIMETYPES:
+            elif mimetype in AUDIO_MIMETYPES or mimetype.startswith("audio/"):
                 kind = "audio"
             else:
                 kind = "other"
@@ -772,6 +797,61 @@ class LLMThread(models.Model):
                 att.write({"res_model": self._name, "res_id": self.id})
 
         return attachments.ids
+
+    def _transcribe_incoming_audio_attachments(self, attachment_ids, user_message_body):
+        """Transcribe unmarked audio attachments (paperclip or legacy native recordings).
+
+        Audio explicitly marked ``llm_media_role=analyze`` stays on the capability-gated
+        direct-audio path. Audio already marked ``llm_media_role=dictation`` already
+        has its transcript in the composer draft. All other incoming audio files default
+        to configured batch STT so text/vision-only models receive the transcript while
+        preserving the original recording for playback/audit.
+        """
+        self.ensure_one()
+        if not attachment_ids:
+            return user_message_body
+        attachments = self.env["ir.attachment"].browse(attachment_ids).exists()
+        unmarked_audio = attachments.filtered(
+            lambda att: (
+                (att.mimetype or "").lower().split(";")[0].strip() in AUDIO_MIMETYPES
+                or (att.mimetype or "").lower().startswith("audio/")
+            )
+            and attachment_media_role(att) is None
+        )
+        if not unmarked_audio:
+            return user_message_body
+
+        transcripts = []
+        for att in unmarked_audio:
+            result = self.transcribe_voice_note(att.id, keep_recording=True)
+            text = (result.get("text") or "").strip()
+            if not text:
+                raise UserError(
+                    _(
+                        "Speech-to-text returned an empty transcript for '%(name)s'. "
+                        "Please retry or type your message."
+                    )
+                    % {"name": att.name or f"audio-{att.id}"}
+                )
+            stt_model_name = result.get("model") or ""
+            if stt_model_name:
+                desc = att.description or ""
+                if "llm_stt_model=" not in desc:
+                    att.write(
+                        {
+                            "description": f"{desc}\nllm_stt_model={stt_model_name}".strip()
+                        }
+                    )
+            transcripts.append((att.name or f"audio-{att.id}", text))
+
+        body = (user_message_body or "").strip()
+        if len(transcripts) == 1 and not body:
+            return transcripts[0][1]
+
+        parts = [body] if body else []
+        for name, text in transcripts:
+            parts.append(f"[Audio transcript — {name}]: {text}")
+        return "\n\n".join(parts)
 
     def get_composer_media_capabilities(self):
         """JSON-safe media capability contract for the active thread model."""

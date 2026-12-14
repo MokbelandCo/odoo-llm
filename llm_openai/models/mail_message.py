@@ -46,7 +46,11 @@ class MailMessage(models.Model):
             else:
                 audios = []
 
-            has_attachments = images or pdfs or texts or audios
+            issues = self._get_attachment_issues_for_llm(
+                is_multimodal=is_multimodal,
+                is_audio_model=is_audio_model,
+            )
+            has_attachments = images or pdfs or texts or audios or issues
 
             if has_attachments:
                 content = []
@@ -57,6 +61,12 @@ class MailMessage(models.Model):
 
                 for txt in texts:
                     text_parts.append(f"--- {txt['name']} ---\n{txt['content']}")
+
+                for issue in issues:
+                    text_parts.append(
+                        f"[Attachment unavailable: {issue['name']} ({issue['mimetype']}) — "
+                        f"{issue['reason']} Do not claim to see its contents.]"
+                    )
 
                 if text_parts:
                     content.append({"type": "text", "text": "\n\n".join(text_parts)})
@@ -157,8 +167,39 @@ class MailMessage(models.Model):
                 "tool_call_id": tool_call_id,
                 "content": content,
             }
+            if is_multimodal and tool_data.get("_mh_ai_media_attachments"):
+                media_images = self._openai_resolve_tool_media_images(
+                    tool_data["_mh_ai_media_attachments"]
+                )
+                if media_images:
+                    formatted_message["_tool_media_images"] = media_images
             return formatted_message
         return None
+
+    def _openai_resolve_tool_media_images(self, media_refs):
+        """Resolve authorized attachment ids from tool metadata into normalized image dicts."""
+        images = []
+        Attachment = self.env["ir.attachment"]
+        for ref in (media_refs or [])[:4]:
+            att_id = ref.get("attachment_id") if isinstance(ref, dict) else None
+            if not att_id:
+                continue
+            att = Attachment.browse(int(att_id)).exists()
+            if not att:
+                continue
+            if not att._filter_access_rules("read"):
+                continue
+            prepared = self._prepare_attachment_image(att)
+            if prepared.get("status") == "ready":
+                images.append(
+                    {
+                        "attachment_id": att.id,
+                        "name": att.name or f"attachment-{att.id}",
+                        "mimetype": prepared["mimetype"],
+                        "data": prepared["data"],
+                    }
+                )
+        return images
 
     def _openai_replay_state(self):
         """Stored Responses output for this assistant turn, for manual replay.

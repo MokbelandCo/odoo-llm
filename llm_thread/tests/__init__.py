@@ -6,6 +6,7 @@ from . import test_tool_selection
 from . import test_tool_selection_tour
 from . import test_browser_company_context
 from . import test_chat_attachments
+from . import test_audio_and_mixed_attachments
 from . import test_chat_media_tour
 from . import test_message_grouping_tour
 from . import test_rename_thread_tool

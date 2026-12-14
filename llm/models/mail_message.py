@@ -3,25 +3,23 @@ import logging
 
 from odoo import _, api, fields, models, tools
 
-from .llm_media_capabilities import MediaCapabilities, attachment_media_role
+from .llm_image_utils import (
+    ALL_SUPPORTED_IMAGE_MIMETYPES,
+    HEIF_IMAGE_MIMETYPES,
+    IMAGE_MAGIC_BYTES,
+    STANDARD_IMAGE_MIMETYPES,
+    detect_image_mimetype,
+    prepare_image_bytes,
+)
+from .llm_media_capabilities import (
+    DEFAULT_MAX_IMAGE_BYTES,
+    MediaCapabilities,
+    attachment_media_role,
+)
 
 _logger = logging.getLogger(__name__)
 
-IMAGE_MIMETYPES = (
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    "image/webp",
-)
-
-# Magic bytes for image type detection
-IMAGE_MAGIC_BYTES = {
-    b"\x89PNG\r\n\x1a\n": "image/png",
-    b"\xff\xd8\xff": "image/jpeg",
-    b"GIF87a": "image/gif",
-    b"GIF89a": "image/gif",
-    b"RIFF": "image/webp",  # RIFF....WEBP
-}
+IMAGE_MIMETYPES = STANDARD_IMAGE_MIMETYPES
 
 PDF_MIMETYPES = ("application/pdf",)
 
@@ -74,26 +72,12 @@ TEXT_MIMETYPES = (
     "application/x-python-code",
 )
 
-SUPPORTED_IMAGE_MIMETYPES = IMAGE_MIMETYPES
+SUPPORTED_IMAGE_MIMETYPES = ALL_SUPPORTED_IMAGE_MIMETYPES
 
 
 def _detect_image_mimetype(raw_bytes):
-    """Detect the real image mimetype from magic bytes.
-
-    Args:
-        raw_bytes: The raw image bytes
-
-    Returns:
-        The detected mimetype or None if not recognized
-    """
-    for magic, mimetype in IMAGE_MAGIC_BYTES.items():
-        if raw_bytes.startswith(magic):
-            # Special check for WebP: must have WEBP after RIFF header
-            if magic == b"RIFF" and len(raw_bytes) >= 12:
-                if raw_bytes[8:12] != b"WEBP":
-                    continue
-            return mimetype
-    return None
+    """Detect the real image mimetype from magic bytes (including HEIC/HEIF)."""
+    return detect_image_mimetype(raw_bytes)
 
 
 def _detect_audio_format(raw_bytes):
@@ -284,53 +268,84 @@ class MailMessage(models.Model):
             lambda att: att.mimetype and att.mimetype in mimetypes and att.datas,
         )
 
-    def _get_image_attachments(self):
-        """Get image attachments with validated mimetype from magic bytes.
+    @api.model
+    def _prepare_attachment_image(self, attachment, max_bytes=DEFAULT_MAX_IMAGE_BYTES):
+        """Safely validate and (if HEIC/HEIF) normalize one ir.attachment image.
 
-        Returns list of dicts with mimetype (validated), data (base64), and name.
-        The mimetype is detected from the actual image content, not from Odoo's
-        stored mimetype, to ensure compatibility with strict API validators
-        like Anthropic Claude.
+        Never modifies the stored ir.attachment record. Reuses the bounded
+        in-memory normalization cache keyed by (attachment.id, attachment.checksum).
         """
-        images = []
-        for att in self._get_attachments_by_mimetype(SUPPORTED_IMAGE_MIMETYPES):
-            try:
-                raw_bytes = base64.b64decode(att.datas)
-                real_mimetype = _detect_image_mimetype(raw_bytes)
+        if not attachment or not attachment.datas:
+            return {
+                "status": "error",
+                "error_code": "empty",
+                "reason": _("Image attachment is empty."),
+            }
+        try:
+            raw_bytes = base64.b64decode(attachment.datas)
+        except (ValueError, TypeError):
+            return {
+                "status": "error",
+                "error_code": "invalid_base64",
+                "reason": _("Image attachment could not be decoded."),
+            }
+        cache_key = (
+            (attachment.id, attachment.checksum)
+            if attachment.id and attachment.checksum
+            else None
+        )
+        return prepare_image_bytes(
+            raw_bytes,
+            stored_mimetype=attachment.mimetype,
+            max_bytes=max_bytes or DEFAULT_MAX_IMAGE_BYTES,
+            cache_key=cache_key,
+        )
 
-                if real_mimetype:
-                    if real_mimetype != att.mimetype:
-                        _logger.debug(
-                            "Image %s: correcting mimetype from %s to %s",
-                            att.name,
-                            att.mimetype,
-                            real_mimetype,
-                        )
-                    images.append(
-                        {
-                            "mimetype": real_mimetype,
-                            "data": att.datas.decode("utf-8"),
-                            "name": att.name or "image",
-                        },
-                    )
-                else:
-                    _logger.warning(
-                        "Could not detect image type for %s, using stored mimetype %s",
-                        att.name,
-                        att.mimetype,
-                    )
-                    images.append(
-                        {
-                            "mimetype": att.mimetype,
-                            "data": att.datas.decode("utf-8"),
-                            "name": att.name or "image",
-                        },
-                    )
-            except (ValueError, TypeError) as e:
+    def _get_image_attachments(self, max_bytes=DEFAULT_MAX_IMAGE_BYTES):
+        """Get validated and normalized image attachments (JPEG/PNG/GIF/WebP + HEIC/HEIF).
+
+        Returns list of dicts with mimetype (provider-supported), data (base64),
+        name, attachment_id, and normalized flag.
+        """
+        self.ensure_one()
+        images = []
+        for att in self.attachment_ids:
+            mimetype = (att.mimetype or "").lower().split(";")[0].strip()
+            if not att.datas:
+                continue
+            is_candidate = mimetype in SUPPORTED_IMAGE_MIMETYPES or mimetype.startswith(
+                "image/"
+            )
+            if not is_candidate:
+                # Sniff magic bytes in case upload had application/octet-stream for a real image
+                try:
+                    header = base64.b64decode(att.datas[:96])
+                    if detect_image_mimetype(header) in SUPPORTED_IMAGE_MIMETYPES:
+                        is_candidate = True
+                except (ValueError, TypeError):
+                    is_candidate = False
+            if not is_candidate:
+                continue
+            prepared = self._prepare_attachment_image(att, max_bytes=max_bytes)
+            if prepared.get("status") == "ready":
+                images.append(
+                    {
+                        "attachment_id": att.id,
+                        "mimetype": prepared["mimetype"],
+                        "original_mimetype": prepared.get("original_mimetype")
+                        or mimetype,
+                        "data": prepared["data"],
+                        "name": att.name or "image",
+                        "normalized": bool(prepared.get("normalized")),
+                        "width": prepared.get("width"),
+                        "height": prepared.get("height"),
+                    },
+                )
+            else:
                 _logger.warning(
-                    "Failed to process image attachment %s: %s",
-                    att.name,
-                    e,
+                    "Skipping unreadable image attachment id=%s code=%s",
+                    att.id,
+                    prepared.get("error_code"),
                 )
         return images
 
@@ -450,70 +465,127 @@ class MailMessage(models.Model):
         supports_text = bool(media_capabilities.get("text_file", True))
         supports_direct_audio = bool(media_capabilities.get("direct_audio_chat"))
         chat_endpoint = media_capabilities.get("chat_endpoint")
+        max_image_bytes = (
+            media_capabilities.get("max_image_bytes") or DEFAULT_MAX_IMAGE_BYTES
+        )
         unsupported = []
 
         for message in self:
             for att in message.attachment_ids:
-                if not att.mimetype or not att.datas:
-                    continue
-
-                mimetype = att.mimetype
+                mimetype = (att.mimetype or "").lower().split(";")[0].strip()
                 reason = None
                 media_role = attachment_media_role(att)
 
-                # Video - never supported by any LLM
-                if mimetype in VIDEO_MIMETYPES:
-                    reason = _("Video files are not supported")
+                if not att.datas:
+                    reason = _("Attachment is empty and cannot be processed.")
+                else:
+                    # Video - never supported by any LLM
+                    if mimetype in VIDEO_MIMETYPES or mimetype.startswith("video/"):
+                        reason = _("Video files are not supported")
 
-                # Office documents - must convert to PDF
-                elif mimetype in OFFICE_MIMETYPES:
-                    reason = _("Office documents must be converted to PDF first")
+                    # Office documents - must convert to PDF
+                    elif mimetype in OFFICE_MIMETYPES:
+                        reason = _("Office documents must be converted to PDF first")
 
-                # Audio policy
-                elif mimetype in AUDIO_MIMETYPES:
-                    if media_role == "dictation":
-                        # Audit/playback only — never sent to the chat model.
-                        reason = None
-                    elif not supports_direct_audio:
-                        if provider_service == "anthropic":
+                    # Audio policy
+                    elif mimetype in AUDIO_MIMETYPES or mimetype.startswith("audio/"):
+                        if media_role == "dictation":
+                            # Audit/playback only — never sent to the chat model.
+                            reason = None
+                        elif not supports_direct_audio:
+                            if provider_service == "anthropic":
+                                reason = _(
+                                    "This model does not accept raw audio. "
+                                    "Use voice dictation to transcribe first."
+                                )
+                            elif chat_endpoint == "responses":
+                                reason = _(
+                                    "Audio cannot be sent through the Responses endpoint. "
+                                    "Use voice dictation, or switch to an audio-capable "
+                                    "Chat Completions model and choose Analyze audio."
+                                )
+                            else:
+                                reason = _(
+                                    "This model does not support direct audio analysis. "
+                                    "Use voice dictation to transcribe first."
+                                )
+                        elif media_role != "analyze":
                             reason = _(
-                                "This model does not accept raw audio. "
-                                "Use voice dictation to transcribe first."
+                                "Attach audio with Analyze audio mode, or use voice "
+                                "dictation to send a transcript instead."
                             )
-                        elif chat_endpoint == "responses":
+
+                    # Images (standard, HEIC/HEIF, and any other image/* catch-all)
+                    elif mimetype in SUPPORTED_IMAGE_MIMETYPES or mimetype.startswith(
+                        "image/"
+                    ):
+                        if not supports_image:
+                            reason = _("This model does not support images")
+                        else:
+                            prepared = self._prepare_attachment_image(
+                                att, max_bytes=max_image_bytes
+                            )
+                            if prepared.get("status") != "ready":
+                                reason = prepared.get("reason") or _(
+                                    "Image file could not be processed."
+                                )
+
+                    elif mimetype in PDF_MIMETYPES:
+                        if not supports_pdf:
+                            reason = _("This model does not support PDFs")
+
+                    elif mimetype in TEXT_MIMETYPES or mimetype.startswith("text/"):
+                        if not supports_text:
                             reason = _(
-                                "Audio cannot be sent through the Responses endpoint. "
-                                "Use voice dictation, or switch to an audio-capable "
-                                "Chat Completions model and choose Analyze audio."
+                                "This model does not support text file attachments"
                             )
                         else:
-                            reason = _(
-                                "This model does not support direct audio analysis. "
-                                "Use voice dictation to transcribe first."
-                            )
-                    elif media_role != "analyze":
-                        reason = _(
-                            "Attach audio with Analyze audio mode, or use voice "
-                            "dictation to send a transcript instead."
+                            try:
+                                base64.b64decode(att.datas).decode("utf-8")
+                            except (UnicodeDecodeError, ValueError):
+                                reason = _(
+                                    "Text file could not be decoded as UTF-8."
+                                )
+
+                    else:
+                        # Catch-all: check if raw bytes are actually a supported image;
+                        # otherwise explicitly surface unsupported file type so nothing is silently omitted.
+                        prepared = self._prepare_attachment_image(
+                            att, max_bytes=max_image_bytes
                         )
-
-                # Images/PDFs/text - capability gated
-                elif mimetype in IMAGE_MIMETYPES and not supports_image:
-                    reason = _("This model does not support images")
-
-                elif mimetype in PDF_MIMETYPES and not supports_pdf:
-                    reason = _("This model does not support PDFs")
-
-                elif mimetype in TEXT_MIMETYPES and not supports_text:
-                    reason = _("This model does not support text file attachments")
+                        if prepared.get("status") == "ready":
+                            if not supports_image:
+                                reason = _("This model does not support images")
+                        else:
+                            reason = _(
+                                "Unsupported file type (%(mimetype)s)."
+                            ) % {"mimetype": mimetype or "unknown"}
 
                 if reason:
                     unsupported.append(
                         {
-                            "name": att.name,
-                            "mimetype": mimetype,
+                            "attachment_id": att.id,
+                            "name": att.name or f"attachment-{att.id}",
+                            "mimetype": mimetype or "application/octet-stream",
                             "reason": reason,
                         },
                     )
 
         return unsupported
+
+    def _get_attachment_issues_for_llm(self, is_multimodal=False, is_audio_model=False):
+        """Return per-file delivery issues for this message so formatters never omit silently."""
+        self.ensure_one()
+        if not self.attachment_ids:
+            return []
+        caps = MediaCapabilities(
+            image=bool(is_multimodal),
+            pdf=bool(is_multimodal),
+            text_file=True,
+            direct_audio_chat=bool(is_audio_model),
+        ).to_dict()
+        return self._get_unsupported_attachments(
+            provider_service=None,
+            is_multimodal=is_multimodal,
+            media_capabilities=caps,
+        )

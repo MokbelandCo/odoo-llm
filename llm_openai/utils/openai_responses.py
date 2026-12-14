@@ -228,10 +228,24 @@ def messages_to_input(messages, model):
             output = message.get("content")
             if not isinstance(output, str):
                 output = json.dumps(output)
+            media_images = message.get("_tool_media_images") or []
+            if media_images:
+                output_parts = [{"type": "input_text", "text": output or ""}]
+                for img in media_images:
+                    output_parts.append(
+                        {
+                            "type": "input_image",
+                            "image_url": f"data:{img['mimetype']};base64,{img['data']}",
+                            "detail": "auto",
+                        }
+                    )
+                output_value = output_parts
+            else:
+                output_value = output or ""
             items.append({
                 "type": "function_call_output",
                 "call_id": message.get("tool_call_id"),
-                "output": output or "",
+                "output": output_value,
             })
     _check_call_pairing(items, model)
     return items
@@ -255,12 +269,53 @@ def _check_call_pairing(items, model):
 
 
 def strip_replay_state(messages):
-    """Chat Completions payloads must not carry the private replay key."""
+    """Chat Completions payloads must not carry private keys.
+
+    If a contiguous block of tool messages carries ``_tool_media_images``
+    (from view_thread_attachment), emit a single follow-up multimodal user
+    message right after the tool block so Chat Completions models receive
+    real ``image_url`` blocks without breaking tool_call_id pairing.
+    """
     cleaned = []
+    pending_images = []
+
+    def _flush_pending_images():
+        if not pending_images:
+            return
+        names = ", ".join(img.get("name") or "image" for img in pending_images)
+        content = [
+            {
+                "type": "text",
+                "text": f"[Attached image content from view_thread_attachment: {names}]",
+            }
+        ]
+        for img in pending_images:
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{img['mimetype']};base64,{img['data']}",
+                    },
+                }
+            )
+        cleaned.append({"role": "user", "content": content})
+        pending_images.clear()
+
     for message in messages:
-        if REPLAY_KEY in message:
-            message = {k: v for k, v in message.items() if k != REPLAY_KEY}
+        if message.get("role") != "tool":
+            _flush_pending_images()
+        if REPLAY_KEY in message or "_tool_media_images" in message:
+            media_images = message.get("_tool_media_images") or []
+            if media_images:
+                pending_images.extend(media_images)
+            message = {
+                k: v
+                for k, v in message.items()
+                if k not in (REPLAY_KEY, "_tool_media_images")
+            }
         cleaned.append(message)
+
+    _flush_pending_images()
     return cleaned
 
 
