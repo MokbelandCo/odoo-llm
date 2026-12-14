@@ -3,6 +3,7 @@
 from werkzeug.exceptions import BadRequest
 
 from odoo import http
+from odoo.exceptions import ValidationError
 from odoo.http import request
 
 from ..oauth import (
@@ -13,14 +14,23 @@ from ..oauth import (
     new_token,
     parse_basic_client_auth,
     redirect_uri_with_params,
+    resource_uris_match,
 )
 
-def _json_response(payload, status=200):
-    return request.make_json_response(payload, status=status)
+def _json_response(payload, status=200, no_store=False):
+    response = request.make_json_response(payload, status=status)
+    if no_store:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
-def _oauth_error(error, description, status=400):
-    return _json_response({"error": error, "error_description": description}, status=status)
+def _oauth_error(error, description, status=400, no_store=False):
+    return _json_response(
+        {"error": error, "error_description": description},
+        status=status,
+        no_store=no_store,
+    )
 
 
 class MCPOAuthController(http.Controller):
@@ -55,7 +65,13 @@ class MCPOAuthController(http.Controller):
     )
     def protected_resource_metadata(self, server_name=None, **kwargs):
         endpoint_path = f"/mcp/{server_name}" if server_name else "/mcp"
-        config = self._config(endpoint_path=endpoint_path)
+        try:
+            config = self._config(endpoint_path=endpoint_path)
+        except ValidationError:
+            return self._cors_json(
+                {"error": "not_found", "error_description": "Unknown MCP resource"},
+                status=404,
+            )
         if not config.oauth_enabled:
             return self._cors_json(
                 {"error": "oauth_disabled", "error_description": "OAuth is disabled"},
@@ -75,8 +91,15 @@ class MCPOAuthController(http.Controller):
         cors="*",
     )
     def authorization_server_metadata(self, **kwargs):
-        config = self._config()
-        if not config.oauth_enabled:
+        try:
+            config = self._config()
+        except ValidationError:
+            config = (
+                request.env["llm.mcp.server.config"]
+                .sudo()
+                .search([("active", "=", True), ("oauth_enabled", "=", True)], limit=1)
+            )
+        if not config or not config.oauth_enabled:
             return self._cors_json(
                 {"error": "oauth_disabled", "error_description": "OAuth is disabled"},
                 status=404,
@@ -180,6 +203,14 @@ class MCPOAuthController(http.Controller):
                 "llm_mcp_server.mcp_oauth_error",
                 {"title": "Unknown client", "message": "client_id is not registered."},
             )
+        if not client.allows_grant("authorization_code"):
+            return request.render(
+                "llm_mcp_server.mcp_oauth_error",
+                {
+                    "title": "Unauthorized client",
+                    "message": "This client does not allow interactive authorization.",
+                },
+            )
         if params["response_type"] != "code":
             return self._authorize_error_redirect(
                 params["redirect_uri"],
@@ -246,7 +277,7 @@ class MCPOAuthController(http.Controller):
             .sudo()
             .search([("client_id", "=", params["client_id"]), ("active", "=", True)], limit=1)
         )
-        if not client or not client.allows_redirect(params["redirect_uri"]):
+        if not client or not client.allows_grant("authorization_code") or not client.allows_redirect(params["redirect_uri"]):
             raise BadRequest("Invalid client or redirect_uri")
         resource = canonical_resource_uri(params["resource"] or config.get_mcp_server_url())
         code = request.env["llm.mcp.oauth.authorization.code"].issue(
@@ -310,19 +341,27 @@ class MCPOAuthController(http.Controller):
                 .search([("refresh_token", "=", params.get("refresh_token"))], limit=1)
             )
             resource = token.resource
-        config = self._config(resource=resource)
+        try:
+            config = self._config(resource=resource)
+        except ValidationError:
+            return _oauth_error(
+                "invalid_target",
+                "resource must be an active MCP server canonical URI",
+                status=400,
+                no_store=True,
+            )
         if not config.oauth_enabled:
-            return _oauth_error("invalid_request", "OAuth is disabled", status=404)
+            return _oauth_error("invalid_request", "OAuth is disabled", status=404, no_store=True)
         if not client:
-            return _oauth_error("invalid_client", "Unknown client_id", status=401)
+            return _oauth_error("invalid_client", "Unknown client_id", status=401, no_store=True)
         if client.is_confidential and not client.check_secret(client_secret):
-            return _oauth_error("invalid_client", "Invalid client secret", status=401)
+            return _oauth_error("invalid_client", "Invalid client secret", status=401, no_store=True)
         if not client.is_confidential and client_secret:
-            return _oauth_error("invalid_client", "Public clients must not send a client_secret", status=401)
+            return _oauth_error("invalid_client", "Public clients must not send a client_secret", status=401, no_store=True)
 
         grant_type = params.get("grant_type")
         if not client.allows_grant(grant_type):
-            return _oauth_error("unauthorized_client", f"Grant {grant_type} is not allowed for this client")
+            return _oauth_error("unauthorized_client", f"Grant {grant_type} is not allowed for this client", no_store=True)
 
         if grant_type == "authorization_code":
             return self._token_authorization_code(config, client, params)
@@ -330,7 +369,7 @@ class MCPOAuthController(http.Controller):
             return self._token_refresh(config, client, params)
         if grant_type == "client_credentials":
             return self._token_client_credentials(config, client, params)
-        return _oauth_error("unsupported_grant_type", "Unsupported grant_type")
+        return _oauth_error("unsupported_grant_type", "Unsupported grant_type", no_store=True)
 
     def _token_authorization_code(self, config, client, params):
         code_value = params.get("code")
@@ -343,15 +382,17 @@ class MCPOAuthController(http.Controller):
             .search([("code", "=", code_value)], limit=1)
         )
         if not code or not code.is_valid(client, redirect_uri, code_verifier, resource):
-            return _oauth_error("invalid_grant", "Authorization code is invalid, expired, or PKCE failed")
+            return _oauth_error("invalid_grant", "Authorization code is invalid, expired, or PKCE failed", no_store=True)
         code.consumed = True
         token = request.env["llm.mcp.oauth.token"].issue(
             client, code.user_id, resource, code.scope, with_refresh=True
         )
-        return _json_response(token.token_response())
+        return _json_response(token.token_response(), no_store=True)
 
     def _token_refresh(self, config, client, params):
         refresh = params.get("refresh_token")
+        if not refresh:
+            return _oauth_error("invalid_grant", "Refresh token is required", no_store=True)
         token = (
             request.env["llm.mcp.oauth.token"]
             .sudo()
@@ -365,26 +406,35 @@ class MCPOAuthController(http.Controller):
             )
         )
         if not token or is_expired(token.refresh_expires):
-            return _oauth_error("invalid_grant", "Refresh token is invalid or expired")
-        resource = canonical_resource_uri(params.get("resource") or token.resource)
+            return _oauth_error("invalid_grant", "Refresh token is invalid or expired", no_store=True)
+        requested_resource = canonical_resource_uri(params.get("resource") or token.resource)
         expected = canonical_resource_uri(config.get_mcp_server_url())
-        if resource != expected:
-            return _oauth_error("invalid_target", "resource must be the MCP server canonical URI")
-        token.revoke()
-        new = request.env["llm.mcp.oauth.token"].issue(
-            client, token.user_id, resource, token.scope, with_refresh=True
-        )
-        return _json_response(new.token_response())
+        if (
+            not resource_uris_match(token.resource, requested_resource)
+            or not resource_uris_match(requested_resource, expected)
+        ):
+            return _oauth_error(
+                "invalid_target",
+                "resource must match the token's original MCP server canonical URI",
+                no_store=True,
+            )
+        if not token.is_refresh_valid(requested_resource) or not token._is_refresh_allowed(config):
+            token.revoke()
+            return _oauth_error("invalid_grant", "Refresh token is no longer authorized", no_store=True)
+        new = token._rotate_refresh_token(client, expected)
+        if not new:
+            return _oauth_error("invalid_grant", "Refresh token is invalid or already used", no_store=True)
+        return _json_response(new.token_response(), no_store=True)
 
     def _token_client_credentials(self, config, client, params):
         if not client.is_confidential:
-            return _oauth_error("unauthorized_client", "client_credentials requires a confidential client")
+            return _oauth_error("unauthorized_client", "client_credentials requires a confidential client", no_store=True)
         if not client.service_user_id:
-            return _oauth_error("invalid_client", "Client is missing a service user")
+            return _oauth_error("invalid_client", "Client is missing a service user", no_store=True)
         resource = canonical_resource_uri(params.get("resource") or config.get_mcp_server_url())
         expected = canonical_resource_uri(config.get_mcp_server_url())
         if resource != expected:
-            return _oauth_error("invalid_target", "resource must be the MCP server canonical URI")
+            return _oauth_error("invalid_target", "resource must be the MCP server canonical URI", no_store=True)
         token = request.env["llm.mcp.oauth.token"].issue(
             client,
             client.service_user_id,
@@ -392,7 +442,7 @@ class MCPOAuthController(http.Controller):
             params.get("scope") or client.scope or MCP_OAUTH_SCOPE,
             with_refresh=False,
         )
-        return _json_response(token.token_response())
+        return _json_response(token.token_response(), no_store=True)
 
     @http.route(
         "/mcp/oauth/revoke",
