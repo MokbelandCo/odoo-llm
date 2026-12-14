@@ -11,3 +11,4 @@ from . import test_message_grouping_tour
 from . import test_rename_thread_tool
 from . import test_popup_and_title_sync_tour
 from . import test_compact_ui_and_tool_rows_tour
+from . import test_mobile_popup_viewport_tour
