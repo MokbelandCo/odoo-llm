@@ -12,18 +12,20 @@
     >
             <button
         t-if="showStop"
-        class="o-mail-Composer-send btn btn-danger o-last"
+        type="button"
+        class="o-mail-Composer-send o-llm-composer-stop btn btn-danger o-last"
         t-att-class="{
                     'btn-sm': extended,
-                    'rounded-circle p-0': !extended,
+                    'rounded-circle p-0 align-self-center flex-shrink-0 d-inline-flex align-items-center justify-content-center': !extended,
                     'me-2': env.inDiscussApp,
                     'border-start-0': env.inDiscussApp and !props.composer.message,
                     'border-0': props.composer.message,
                 }"
         t-on-click="stopStreaming"
+        title="Stop generation"
         aria-label="Stop generation"
       >
-                <i class="fa fa-fw fa-lg fa-stop" />
+                <i class="fa fa-stop" aria-hidden="true" />
             </button>
             <button
         t-elif="!compact or hasTouch()"
