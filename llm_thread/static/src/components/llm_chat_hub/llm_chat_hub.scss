@@ -134,34 +134,17 @@
       max-width: 100%;
     }
 
-    // Keep the tool result card strictly inside the popup. 4.75rem accounts
-    // for thread padding and the message sidebar so the card is narrower
-    // than the window itself.
+    // Keep compact tool rows strictly inside the popup without horizontal overflow.
     .o_llm_tool_result,
-    .o_llm_tool_calls {
+    .o_llm_tool_rows {
       box-sizing: border-box;
       width: 100%;
-      max-width: 18.5rem; // fallback if container query units are unavailable
-      max-width: calc(100cqi - 4.75rem);
+      max-width: 100%;
       min-width: 0;
       overflow: hidden;
     }
 
     .o_llm_tool_result {
-      .o_llm_tool_result_header {
-        flex-wrap: wrap;
-        column-gap: 0.25rem;
-        min-width: 0;
-
-        strong,
-        span {
-          min-width: 0;
-          max-width: 100%;
-          overflow-wrap: anywhere;
-          word-break: break-word;
-        }
-      }
-
       pre {
         max-width: 100%;
         overflow-x: auto;
@@ -169,12 +152,6 @@
         overflow-wrap: anywhere;
         word-break: break-word;
       }
-    }
-
-    .o_llm_tool_calls .badge {
-      max-width: 100%;
-      white-space: normal;
-      overflow-wrap: anywhere;
     }
   }
 }

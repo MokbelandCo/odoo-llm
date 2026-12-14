@@ -231,6 +231,17 @@
                         <t t-call="llm_thread.LLMThreadHeader.settings" />
                     </div>
                 </t>
+
+                <button
+                    t-if="canOpenInPopup"
+                    type="button"
+                    class="o-llm-open-in-popup-btn btn btn-sm btn-outline-secondary d-inline-flex align-items-center justify-content-center"
+                    t-on-click="openInPopup"
+                    t-att-title="openInPopupLabel"
+                    t-att-aria-label="openInPopupLabel"
+                >
+                    <i class="fa fa-compress" aria-hidden="true" />
+                </button>
             </div>
         </div>
     </t>

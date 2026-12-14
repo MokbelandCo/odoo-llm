@@ -14,10 +14,28 @@ class LLMResource(models.Model):
     _sql_constraints = [
         (
             "unique_resource_reference",
-            "UNIQUE(model_id, res_id)",
-            "A resource already exists for this record. Please use the existing resource.",
+            "UNIQUE(model_id, res_id, security_scope)",
+            "A resource already exists for this record and security scope.",
         ),
     ]
+
+    def _auto_init(self):
+        # Drop legacy 2-column unique constraint before super() creates the 3-column one.
+        self.env.cr.execute(
+            """
+            SELECT pg_get_constraintdef(c.oid)
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            WHERE t.relname = %s AND c.conname = %s
+            """,
+            (self._table, f"{self._table}_unique_resource_reference"),
+        )
+        row = self.env.cr.fetchone()
+        if row and "security_scope" not in row[0]:
+            self.env.cr.execute(
+                f'ALTER TABLE "{self._table}" DROP CONSTRAINT IF EXISTS "{self._table}_unique_resource_reference"'
+            )
+        return super()._auto_init()
 
     name = fields.Char(
         string="Name",
@@ -44,6 +62,18 @@ class LLMResource(models.Model):
         required=True,
         tracking=True,
         help="The ID of the referenced record",
+    )
+    owner_id = fields.Many2one(
+        "res.users",
+        default=lambda self: self.env.user,
+        index=True,
+        readonly=True,
+    )
+    security_scope = fields.Char(
+        default="default",
+        required=True,
+        index=True,
+        help="Integration-defined content scope used by live source authorization.",
     )
     content = fields.Text(
         string="Content",

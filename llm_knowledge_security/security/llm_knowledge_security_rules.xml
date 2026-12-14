@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!--
+        Global defense-in-depth read rules (no groups = AND-ed with all group rules).
+        A permissive competing group rule cannot bypass these ceilings.
+        Dynamic live source model/record/field/adapter authorization is enforced
+        in Python alongside these rules on every access.
+    -->
+    <record id="rule_llm_knowledge_collection_security_read" model="ir.rule">
+        <field name="name">LLM Knowledge Collection: group, company, and external active ceiling</field>
+        <field name="model_id" ref="llm_knowledge.model_llm_knowledge_collection"/>
+        <field name="domain_force">['&amp;', '|', ('allowed_group_ids', '=', False), ('allowed_group_ids', 'in', user.groups_id.ids or [0]), '|', ('company_id', '=', False), ('company_id', 'in', company_ids or [0])] if user.has_group('base.group_user') else ['&amp;', '&amp;', ('active', '=', True), '|', ('allowed_group_ids', '=', False), ('allowed_group_ids', 'in', user.groups_id.ids or [0]), '|', ('company_id', '=', False), ('company_id', 'in', company_ids or [0])]</field>
+        <field name="perm_read" eval="True"/>
+        <field name="perm_write" eval="False"/>
+        <field name="perm_create" eval="False"/>
+        <field name="perm_unlink" eval="False"/>
+    </record>
+
+    <record id="rule_llm_resource_security_read" model="ir.rule">
+        <field name="name">LLM Resource: valid source link, collection policy, and standalone ceiling</field>
+        <field name="model_id" ref="llm_knowledge.model_llm_resource"/>
+        <field name="domain_force">['&amp;', '&amp;', ('model_id', '!=', False), ('res_id', '&gt;', 0), '|', ('collection_ids', 'any', ['&amp;', '|', ('allowed_group_ids', '=', False), ('allowed_group_ids', 'in', user.groups_id.ids or [0]), '|', ('company_id', '=', False), ('company_id', 'in', company_ids or [0])]), '&amp;', ('collection_ids', '=', False), ('owner_id', '=', user.id)] if user.has_group('base.group_user') else ['&amp;', '&amp;', ('model_id', '!=', False), ('res_id', '&gt;', 0), ('collection_ids', 'any', ['&amp;', '&amp;', ('active', '=', True), '|', ('allowed_group_ids', '=', False), ('allowed_group_ids', 'in', user.groups_id.ids or [0]), '|', ('company_id', '=', False), ('company_id', 'in', company_ids or [0])])]</field>
+        <field name="perm_read" eval="True"/>
+        <field name="perm_write" eval="False"/>
+        <field name="perm_create" eval="False"/>
+        <field name="perm_unlink" eval="False"/>
+    </record>
+
+    <record id="rule_llm_knowledge_chunk_security_read" model="ir.rule">
+        <field name="name">LLM Knowledge Chunk: resource link, collection policy, and standalone ceiling</field>
+        <field name="model_id" ref="llm_knowledge.model_llm_knowledge_chunk"/>
+        <field name="domain_force">[('resource_id', 'any', ['&amp;', '&amp;', ('model_id', '!=', False), ('res_id', '&gt;', 0), '|', ('collection_ids', 'any', ['&amp;', '|', ('allowed_group_ids', '=', False), ('allowed_group_ids', 'in', user.groups_id.ids or [0]), '|', ('company_id', '=', False), ('company_id', 'in', company_ids or [0])]), '&amp;', ('collection_ids', '=', False), ('owner_id', '=', user.id)])] if user.has_group('base.group_user') else [('resource_id', 'any', ['&amp;', '&amp;', ('model_id', '!=', False), ('res_id', '&gt;', 0), ('collection_ids', 'any', ['&amp;', '&amp;', ('active', '=', True), '|', ('allowed_group_ids', '=', False), ('allowed_group_ids', 'in', user.groups_id.ids or [0]), '|', ('company_id', '=', False), ('company_id', 'in', company_ids or [0])])])]</field>
+        <field name="perm_read" eval="True"/>
+        <field name="perm_write" eval="False"/>
+        <field name="perm_create" eval="False"/>
+        <field name="perm_unlink" eval="False"/>
+    </record>
+</odoo>

@@ -261,15 +261,19 @@ class LLMMCPServerConfig(models.Model):
     def get_exposed_tools(self):
         """Return active ``llm.tool`` records this config may advertise or execute.
 
-        Search runs without sudo() so ``llm.tool`` record rules still apply.
+        Config metadata is read with sudo() so portal/limited users do not need
+        read access to ``llm.mcp.server.config``, while ``llm.tool`` search runs
+        strictly without sudo() so ``llm.tool`` ACLs and record rules still apply.
         """
         self.ensure_one()
+        config_sudo = self.sudo()
         Tool = self.env["llm.tool"]
         domain = [("active", "=", True)]
-        if self.tool_mode == "selected":
-            if not self.tool_ids:
+        if config_sudo.tool_mode == "selected":
+            allowed_ids = config_sudo.tool_ids.ids
+            if not allowed_ids:
                 return Tool.browse()
-            domain.append(("id", "in", self.tool_ids.ids))
+            domain.append(("id", "in", allowed_ids))
         return Tool.search(domain)
 
     def is_tool_exposed(self, tool):
@@ -277,9 +281,10 @@ class LLMMCPServerConfig(models.Model):
         self.ensure_one()
         if not tool or not tool.active:
             return False
-        if self.tool_mode == "all":
+        config_sudo = self.sudo()
+        if config_sudo.tool_mode == "all":
             return True
-        return tool in self.tool_ids
+        return tool.id in config_sudo.tool_ids.ids
 
     def get_base_url(self):
         """Public origin used in OAuth metadata (no trailing slash)."""

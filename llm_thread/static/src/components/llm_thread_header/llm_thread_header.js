@@ -20,6 +20,11 @@ export class LLMThreadHeader extends Component {
     this.mailStore = useState(useService("mail.store"));
     this.orm = useService("orm");
     this.notification = useService("notification");
+    try {
+      this.popupHub = useService("llm.popup_hub");
+    } catch (_error) {
+      this.popupHub = null;
+    }
 
     // Local state
     this.state = useState({
@@ -54,6 +59,21 @@ export class LLMThreadHeader extends Component {
    */
   get compact() {
     return Boolean(this.props.compact);
+  }
+
+  get openInPopupLabel() {
+    return _t("Open in popup");
+  }
+
+  get canOpenInPopup() {
+    return Boolean(!this.compact && this.hasActiveThread && this.popupHub);
+  }
+
+  async openInPopup() {
+    if (!this.canOpenInPopup) {
+      return;
+    }
+    await this.popupHub.openThread(this.activeThread.id);
   }
 
   /**

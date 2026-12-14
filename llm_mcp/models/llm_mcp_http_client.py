@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 from urllib.parse import urlparse
 
@@ -11,18 +12,37 @@ from .llm_mcp_bus_manager import (
     MCP_CLIENT_INFO,
     MCP_CLIENT_PROTOCOL_VERSION,
 )
+from .llm_mcp_security import canonical_resource
 
 DEFAULT_TIMEOUT = 30
+_AUTH_PARAM = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*("([^"]*)"|[^,\s]*)')
+
+
+class MCPAuthError(UserError):
+    """The remote MCP server or its authorization server rejected a credential."""
+
+
+class MCPOAuthError(UserError):
+    """OAuth endpoint error. ``error`` holds the RFC 6749 error code, if any."""
+
+    def __init__(self, message, error=None, status=None):
+        super().__init__(message)
+        self.error = error
+        self.status = status
+
+
+def parse_www_authenticate(header):
+    """Auth-params of a ``WWW-Authenticate: Bearer ...`` header as a dict."""
+    params = {}
+    for match in _AUTH_PARAM.finditer(header or ""):
+        key = match.group(1).lower()
+        value = match.group(3) if match.group(3) is not None else match.group(2)
+        params[key] = value
+    return params
 
 
 def _parse_www_authenticate_resource_metadata(header):
-    if not header:
-        return None
-    for part in header.split(","):
-        part = part.strip()
-        if part.lower().startswith("resource_metadata="):
-            return part.split("=", 1)[1].strip().strip('"')
-    return None
+    return parse_www_authenticate(header).get("resource_metadata") or None
 
 
 def _parse_json_or_sse(response):
@@ -43,98 +63,166 @@ def _parse_json_or_sse(response):
     return response.json()
 
 
+class _MCPSessionState:
+    """Protocol state of one MCP session (one connection + one identity)."""
+
+    def __init__(self):
+        self.initialized = False
+        self.session_id = None
+        self.protocol_version = None
+        self.server_info = None
+        self.request_counter = 0
+
+
 class MCPHttpClient:
-    """Streamable HTTP MCP client with optional OAuth 2.1."""
+    """Streamable HTTP MCP client with optional OAuth 2.1.
+
+    Session state (``Mcp-Session-Id``, negotiated protocol) is cached per
+    connection *and identity*: the shared service identity of a server, or one
+    per-user credential (user id, credential id and its token generation). Two
+    Odoo users never share a remote MCP session, and reconnecting a user starts
+    a fresh session.
+    """
 
     _instances = {}
     _lock = threading.Lock()
 
-    def __new__(cls, env, server):
-        key = f"http_{server.id}"
-        with cls._lock:
-            instance = cls._instances.get(key)
-            if instance is None:
-                instance = super().__new__(cls)
-                instance._init_properties(env, server)
-                cls._instances[key] = instance
-            else:
-                instance.env = env
-                instance.server_id = server.id
-            return instance
+    def __init__(self, env, server, credential=None):
+        self.env = env
+        self.server = server
+        self.credential = credential
+        self.cache_key = self.cache_key_for(server.id, credential)
+        with self._lock:
+            state = self._instances.get(self.cache_key)
+            if state is None:
+                state = _MCPSessionState()
+                self._instances[self.cache_key] = state
+        self.state = state
+
+    @staticmethod
+    def cache_key_for(server_id, credential=None):
+        if credential:
+            cred = credential.sudo()
+            return (
+                "http",
+                server_id,
+                "user",
+                cred.user_id.id,
+                cred.id,
+                cred.token_generation,
+            )
+        return ("http", server_id, "shared")
 
     @classmethod
     def discard(cls, server_id):
+        """Drop every cached session of a server (shared and all users)."""
         with cls._lock:
-            cls._instances.pop(f"http_{server_id}", None)
+            for key in [k for k in cls._instances if k[1] == server_id]:
+                cls._instances.pop(key, None)
 
-    def _init_properties(self, env, server):
-        self.env = env
-        self.server_id = server.id
-        self._initialized = False
-        self._request_counter = 0
-        self.protocol_version = None
-        self.server_info = None
-        self.session_id = None
+    @classmethod
+    def discard_user(cls, server_id, user_id):
+        """Drop only ``user_id``'s cached sessions on a server."""
+        with cls._lock:
+            for key in [
+                k
+                for k in cls._instances
+                if k[1] == server_id and k[2] == "user" and k[3] == user_id
+            ]:
+                cls._instances.pop(key, None)
 
-    def _record(self):
-        return self.env["llm.mcp.server"].browse(self.server_id)
+    # Read-only views kept for callers that inspected the old singleton.
+    @property
+    def protocol_version(self):
+        return self.state.protocol_version
+
+    @property
+    def server_info(self):
+        return self.state.server_info
+
+    @property
+    def session_id(self):
+        return self.state.session_id
 
     def _next_id(self):
         with self._lock:
-            self._request_counter += 1
-            return self._request_counter
+            self.state.request_counter += 1
+            return self.state.request_counter
 
-    def _headers(self, server, access_token=None):
+    def _headers(self, access_token):
         headers = {
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
             "Mcp-Protocol-Version": MCP_CLIENT_PROTOCOL_VERSION,
         }
-        token = access_token or server.get_http_access_token()
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
+        if access_token:
+            headers["Authorization"] = f"Bearer {access_token}"
+        if self.state.session_id:
+            headers["Mcp-Session-Id"] = self.state.session_id
         return headers
 
-    def _post(self, server, payload, allow_oauth_retry=True):
+    def _post(self, payload, allow_auth_retry=True, allow_session_retry=True):
+        server = self.server
         url = (server.url or "").strip()
         if not url:
             raise UserError("HTTP MCP server URL is required")
+        access_token = server._mcp_access_token(self.credential)
         try:
             response = requests.post(
                 url,
                 json=payload,
-                headers=self._headers(server),
+                headers=self._headers(access_token),
                 timeout=DEFAULT_TIMEOUT,
             )
         except RequestException as exc:
             raise UserError(f"MCP HTTP request failed: {exc}") from exc
 
+        www_authenticate = response.headers.get("WWW-Authenticate")
+        if response.status_code == 401:
+            if allow_auth_retry and server._mcp_can_refresh(self.credential):
+                server._mcp_access_token(
+                    self.credential,
+                    force_refresh=True,
+                    metadata_url=_parse_www_authenticate_resource_metadata(
+                        www_authenticate
+                    ),
+                )
+                return self._post(
+                    payload,
+                    allow_auth_retry=False,
+                    allow_session_retry=allow_session_retry,
+                )
+            raise server._mcp_auth_failure(self.credential, 401, www_authenticate)
+        if response.status_code == 403:
+            raise server._mcp_auth_failure(self.credential, 403, www_authenticate)
         if (
-            response.status_code == 401
-            and allow_oauth_retry
-            and server.auth_type == "oauth"
+            response.status_code == 404
+            and self.state.session_id
+            and allow_session_retry
+            and payload.get("method") != "initialize"
         ):
-            metadata_url = _parse_www_authenticate_resource_metadata(
-                response.headers.get("WWW-Authenticate")
+            # Streamable HTTP: 404 on a known session id means the server
+            # dropped the session. Start a new one and replay once.
+            self.state.initialized = False
+            self.state.session_id = None
+            self.initialize()
+            return self._post(
+                payload,
+                allow_auth_retry=allow_auth_retry,
+                allow_session_retry=False,
             )
-            server._refresh_oauth_token(metadata_url=metadata_url)
-            server.invalidate_recordset()
-            return self._post(server, payload, allow_oauth_retry=False)
-
         if response.status_code >= 400:
             raise UserError(
-                f"MCP HTTP {response.status_code}: {(response.text or '')[:500]}"
+                f"MCP HTTP {response.status_code}: "
+                f"{server._mcp_mask((response.text or '')[:500], access_token)}"
             )
 
         session_id = response.headers.get("Mcp-Session-Id")
         if session_id:
-            self.session_id = session_id
+            self.state.session_id = session_id
         return _parse_json_or_sse(response)
 
     def initialize(self):
-        server = self._record()
         payload = {
             "jsonrpc": "2.0",
             "id": self._next_id(),
@@ -145,13 +233,14 @@ class MCPHttpClient:
                 "capabilities": {"tools": {}},
             },
         }
-        body = self._post(server, payload)
+        body = self._post(payload)
+        if "error" in body:
+            raise UserError(body["error"].get("message") or "initialize failed")
         result = body.get("result") or {}
-        self.protocol_version = result.get("protocolVersion")
-        self.server_info = result.get("serverInfo")
-        self._initialized = True
+        self.state.protocol_version = result.get("protocolVersion")
+        self.state.server_info = result.get("serverInfo")
+        self.state.initialized = True
         self._post(
-            server,
             {
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized",
@@ -161,11 +250,9 @@ class MCPHttpClient:
         return True
 
     def list_tools(self):
-        if not self._initialized:
+        if not self.state.initialized:
             self.initialize()
-        server = self._record()
         body = self._post(
-            server,
             {
                 "jsonrpc": "2.0",
                 "id": self._next_id(),
@@ -173,17 +260,15 @@ class MCPHttpClient:
                 "params": {},
             },
         )
-        result = body.get("result") or {}
         if "error" in body:
             raise UserError(body["error"].get("message") or "tools/list failed")
+        result = body.get("result") or {}
         return result.get("tools") or []
 
     def call_tool(self, tool_name, arguments):
-        if not self._initialized:
+        if not self.state.initialized:
             self.initialize()
-        server = self._record()
         body = self._post(
-            server,
             {
                 "jsonrpc": "2.0",
                 "id": self._next_id(),
@@ -211,7 +296,17 @@ class MCPHttpClient:
         return content_result
 
 
+def _get_json(url):
+    response = requests.get(
+        url, timeout=DEFAULT_TIMEOUT, headers={"Accept": "application/json"}
+    )
+    if response.status_code == 200:
+        return response.json()
+    return None
+
+
 def discover_protected_resource_metadata(resource_url, metadata_url=None):
+    """RFC 9728 metadata. Its ``resource`` must be the canonical MCP URL."""
     urls = []
     if metadata_url:
         urls.append(metadata_url)
@@ -224,17 +319,28 @@ def discover_protected_resource_metadata(resource_url, metadata_url=None):
     last_error = None
     for url in urls:
         try:
-            response = requests.get(url, timeout=DEFAULT_TIMEOUT)
-            if response.status_code == 200:
-                return response.json()
-        except RequestException as exc:
+            metadata = _get_json(url)
+        except (RequestException, ValueError) as exc:
             last_error = exc
+            continue
+        if metadata is None:
+            continue
+        advertised = metadata.get("resource")
+        if advertised and canonical_resource(advertised) != canonical_resource(
+            resource_url
+        ):
+            raise UserError(
+                f"Protected resource metadata is for {advertised}, "
+                f"not {canonical_resource(resource_url)}."
+            )
+        return metadata
     raise UserError(
         f"Could not fetch OAuth protected resource metadata for {resource_url}: {last_error}"
     )
 
 
 def discover_authorization_server_metadata(issuer):
+    """RFC 8414 metadata. Its ``issuer`` must equal the advertised issuer."""
     issuer = issuer.rstrip("/")
     parsed = urlparse(issuer)
     path = parsed.path.rstrip("/")
@@ -246,12 +352,33 @@ def discover_authorization_server_metadata(issuer):
     last_error = None
     for url in urls:
         try:
-            response = requests.get(url, timeout=DEFAULT_TIMEOUT)
-            if response.status_code == 200:
-                return response.json()
-        except RequestException as exc:
+            metadata = _get_json(url)
+        except (RequestException, ValueError) as exc:
             last_error = exc
+            continue
+        if metadata is None:
+            continue
+        if (metadata.get("issuer") or "").rstrip("/") != issuer:
+            raise UserError(
+                f"Authorization server metadata issuer {metadata.get('issuer')!r} "
+                f"does not match the advertised issuer {issuer!r}."
+            )
+        return metadata
     raise UserError(f"Could not fetch authorization server metadata: {last_error}")
+
+
+def _oauth_error_from_response(response, label):
+    error = description = None
+    try:
+        body = response.json()
+        error = body.get("error")
+        description = body.get("error_description")
+    except ValueError:
+        description = (response.text or "")[:300]
+    message = f"{label} {response.status_code}: {error or 'error'}"
+    if description:
+        message += f" ({description})"
+    return MCPOAuthError(message, error=error, status=response.status_code)
 
 
 def request_oauth_token(token_endpoint, data, client_id=None, client_secret=None):
@@ -269,7 +396,42 @@ def request_oauth_token(token_endpoint, data, client_id=None, client_secret=None
     except RequestException as exc:
         raise UserError(f"OAuth token request failed: {exc}") from exc
     if response.status_code >= 400:
-        raise UserError(
-            f"OAuth token error {response.status_code}: {(response.text or '')[:500]}"
-        )
+        raise _oauth_error_from_response(response, "OAuth token error")
     return response.json()
+
+
+def register_oauth_client(registration_endpoint, metadata):
+    """RFC 7591 dynamic client registration."""
+    try:
+        response = requests.post(
+            registration_endpoint,
+            json=metadata,
+            headers={"Accept": "application/json"},
+            timeout=DEFAULT_TIMEOUT,
+        )
+    except RequestException as exc:
+        raise UserError(f"OAuth client registration failed: {exc}") from exc
+    if response.status_code >= 400:
+        raise _oauth_error_from_response(response, "OAuth client registration error")
+    return response.json()
+
+
+def revoke_oauth_token(
+    revocation_endpoint, token, token_type_hint, client_id=None, client_secret=None
+):
+    """RFC 7009 revocation. Best effort: returns False instead of raising."""
+    if not revocation_endpoint or not token:
+        return False
+    data = {"token": token, "token_type_hint": token_type_hint}
+    auth = None
+    if client_id and client_secret:
+        auth = (client_id, client_secret)
+    elif client_id:
+        data["client_id"] = client_id
+    try:
+        response = requests.post(
+            revocation_endpoint, data=data, auth=auth, timeout=DEFAULT_TIMEOUT
+        )
+    except RequestException:
+        return False
+    return response.status_code < 400

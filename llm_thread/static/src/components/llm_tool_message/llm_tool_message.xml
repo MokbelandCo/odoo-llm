@@ -1,99 +1,147 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <templates xml:space="preserve">
     <t t-name="llm_thread.LLMToolMessage">
-        <div class="o_llm_tool_result">
-            <!-- Tool Header -->
-            <div
-        class="o_llm_tool_result_header d-flex align-items-center mb-2"
-      >
-                <i t-attf-class="fa me-2 {{ statusIconClass }}" />
-                <strong class="me-2">
-                    Tool: <t t-esc="toolName" />
-                </strong>
-                <span class="text-muted small">
-                    (ID: <t t-esc="toolCallId" />)
-                </span>
-                <span
-          t-if="status !== 'completed' and status !== 'error'"
-          class="badge bg-secondary ms-2"
+        <div
+            class="o_llm_tool_result o_llm_tool_row"
+            t-att-class="{
+                'o_llm_tool_row--expanded': state.expanded,
+                'o_llm_tool_row--error': isError,
+                'o_llm_tool_row--pending-approval': isPendingApproval,
+            }"
+            t-att-data-tool-call-id="toolCallId"
+            t-att-data-tool-status="status"
         >
-                    <t t-esc="status" />
-                </span>
+            <!-- Compact single-line summary row (always shown) -->
+            <div class="o_llm_tool_result_header o_llm_tool_row_summary d-flex align-items-center gap-1">
+                <button
+                    type="button"
+                    class="o_llm_tool_row_toggle btn btn-link btn-sm p-0 text-decoration-none d-flex align-items-center flex-grow-1 min-width-0 text-start"
+                    t-on-click="toggleExpanded"
+                    t-att-aria-expanded="state.expanded ? 'true' : 'false'"
+                    t-att-title="toggleTitle"
+                    t-att-aria-label="toggleTitle"
+                >
+                    <i
+                        t-attf-class="o_llm_tool_row_chevron fa fa-fw flex-shrink-0 {{ state.expanded ? 'fa-caret-down' : 'fa-caret-right' }}"
+                        aria-hidden="true"
+                    />
+                    <span class="o_llm_tool_row_name text-truncate" t-esc="toolName" />
+                    <span
+                        t-if="!canApproveOrDeny"
+                        class="o_llm_tool_row_sep flex-shrink-0"
+                        aria-hidden="true"
+                    >·</span>
+                    <span
+                        t-if="!canApproveOrDeny"
+                        class="o_llm_tool_row_status flex-shrink-0"
+                        t-att-class="statusTextClass"
+                        t-esc="compactStatusLabel"
+                    />
+                </button>
+                <!-- XPath anchor for downstream extensions inheriting //span[hasclass('badge')]/t[@t-esc='status'] -->
+                <span t-if="false" class="badge"><t t-esc="status" /></span>
+
+                <!-- Pending approval controls: always visible even while collapsed -->
+                <div
+                    t-if="canApproveOrDeny"
+                    class="o_llm_tool_row_actions d-flex align-items-center gap-1 flex-shrink-0"
+                >
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-primary o_llm_tool_approve_btn"
+                        t-att-disabled="state.approvalBusy"
+                        t-att-aria-label="approveAriaLabel"
+                        t-on-click.stop="onClickApprove"
+                    >
+                        <i
+                            t-if="state.approvalBusy"
+                            class="fa fa-spinner fa-spin me-1"
+                            aria-hidden="true"
+                        />
+                        <t t-esc="approveLabel" />
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-outline-secondary o_llm_tool_deny_btn"
+                        t-att-disabled="state.approvalBusy"
+                        t-att-aria-label="denyAriaLabel"
+                        t-on-click.stop="onClickDeny"
+                    >
+                        <t t-esc="denyLabel" />
+                    </button>
+                </div>
             </div>
 
+            <!-- Inline approval error message if approve/deny failed -->
             <div
-        t-if="recordLinks.length"
-        class="o_llm_tool_record_links d-flex flex-wrap gap-2 mb-2"
-      >
+                t-if="state.approvalError"
+                class="o_llm_tool_approval_error text-danger small mt-1"
+                role="alert"
+            >
+                <t t-esc="state.approvalError" />
+            </div>
+
+            <!-- Record links (when present) -->
+            <div
+                t-if="recordLinks.length"
+                class="o_llm_tool_record_links d-flex flex-wrap gap-1 mt-1"
+            >
                 <a
-          t-foreach="recordLinks"
-          t-as="link"
-          t-key="link.ref"
-          class="o_llm_record_link o_llm_tool_record_link btn btn-sm btn-outline-primary"
-          t-att-href="link.url"
-          t-att-data-oe-model="link.model"
-          t-att-data-oe-id="link.id"
-          t-att-title="recordLinkLabel(link)"
-        >
+                    t-foreach="recordLinks"
+                    t-as="link"
+                    t-key="link.ref"
+                    class="o_llm_record_link o_llm_tool_record_link btn btn-sm btn-outline-primary py-0 px-2"
+                    t-att-href="link.url"
+                    t-att-data-oe-model="link.model"
+                    t-att-data-oe-id="link.id"
+                    t-att-title="recordLinkLabel(link)"
+                >
                     <i class="fa fa-external-link me-1" aria-hidden="true" />
                     <t t-esc="recordLinkLabel(link)" />
                 </a>
             </div>
 
-            <!-- Arguments Section -->
-            <div class="o_llm_tool_result_section mb-2">
-                <div class="d-flex align-items-center">
-                    <button
-            class="btn btn-sm btn-link p-0 text-decoration-none text-muted"
-            t-on-click="toggleArgs"
-            type="button"
-          >
-                        <i
-              t-attf-class="fa me-1 {{ state.showArgs ? 'fa-chevron-down' : 'fa-chevron-right' }}"
-            />
-                        <strong class="small">Arguments</strong>
-                    </button>
+            <!-- Expanded disclosure panel: call ID, status/timing, arguments, result/error -->
+            <div t-if="state.expanded" class="o_llm_tool_row_details mt-1">
+                <div class="o_llm_tool_row_meta text-muted small mb-1 d-flex flex-wrap gap-2">
+                    <span class="o_llm_tool_row_call_id">
+                        <strong>ID:</strong> <code t-esc="toolCallId" />
+                    </span>
+                    <span class="o_llm_tool_row_meta_status">
+                        <strong>Status:</strong> <t t-esc="compactStatusLabel" />
+                    </span>
+                    <span t-if="timingText" class="o_llm_tool_row_timing">
+                        <strong>Time:</strong> <t t-esc="timingText" />
+                    </span>
+                    <span t-if="attemptCount gt 1" class="o_llm_tool_row_attempts">
+                        <strong>Attempts:</strong> <t t-esc="attemptCount" />
+                    </span>
                 </div>
-                <div t-if="state.showArgs" class="o_llm_tool_result_args mt-2">
-                    <pre class="bg-light p-2 rounded small overflow-auto"><code
-              t-esc="argumentsFormatted"
-            /></pre>
-                </div>
-            </div>
 
-            <!-- Result Section -->
-            <div class="o_llm_tool_result_section">
-                <div class="d-flex align-items-center">
-                    <button
-            class="btn btn-sm btn-link p-0 text-decoration-none text-muted"
-            t-on-click="toggleResult"
-            type="button"
-          >
-                        <i
-              t-attf-class="fa me-1 {{ state.showResult ? 'fa-chevron-down' : 'fa-chevron-right' }}"
-            />
-                        <strong class="small">
-                            <t t-if="isError">Error</t>
-                            <t t-else="">Result</t>
-                        </strong>
-                    </button>
+                <div class="o_llm_tool_result_section mb-1">
+                    <div class="o_llm_tool_detail_label text-muted small fw-semibold">
+                        Arguments
+                    </div>
+                    <div class="o_llm_tool_result_args mt-1">
+                        <pre class="bg-light p-2 rounded small overflow-auto"><code t-esc="argumentsFormatted" /></pre>
+                    </div>
                 </div>
-                <div
-          t-if="state.showResult"
-          class="o_llm_tool_result_content mt-2"
-        >
-                    <pre
-            t-if="isError"
-            class="bg-danger-subtle border border-danger text-danger p-2 rounded small overflow-auto"
-          >
-                        <code t-esc="resultFormatted" />
-                    </pre>
-                    <pre
-            t-else=""
-            class="bg-light border p-2 rounded small overflow-auto"
-          >
-                        <code t-esc="resultFormatted" />
-                    </pre>
+
+                <div class="o_llm_tool_result_section">
+                    <div class="o_llm_tool_detail_label text-muted small fw-semibold">
+                        <t t-if="isError">Error</t>
+                        <t t-else="">Result</t>
+                    </div>
+                    <div class="o_llm_tool_result_content mt-1">
+                        <pre
+                            t-if="isError"
+                            class="bg-danger-subtle border border-danger text-danger p-2 rounded small overflow-auto"
+                        ><code t-esc="resultFormatted" /></pre>
+                        <pre
+                            t-else=""
+                            class="bg-light border p-2 rounded small overflow-auto"
+                        ><code t-esc="resultFormatted" /></pre>
+                    </div>
                 </div>
             </div>
         </div>

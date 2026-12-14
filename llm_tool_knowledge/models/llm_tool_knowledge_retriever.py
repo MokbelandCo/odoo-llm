@@ -21,19 +21,22 @@ class LLMToolKnowledgeRetriever(models.Model):
         Returns:
             list: List of tuples with collection_id and name
         """
-        Collection = self.env["llm.knowledge.collection"].sudo()
-        collections = Collection.search([("active", "=", True)])
-        return [(str(collection.id), collection.name) for collection in collections]
+        values = self.env["llm.knowledge.collection"].llm_discover(limit=100)
+        return [(str(value["id"]), value["name"]) for value in values]
 
     def get_input_schema(self):
         schema = super().get_input_schema()
         if self.implementation == "knowledge_retriever":
             available_collections = self._get_available_collections()
-            collections_description = ", ".join(
-                [
-                    f"'{name}' (ID: {collection_id})"
-                    for collection_id, name in available_collections
-                ]
+            collections_description = (
+                ", ".join(
+                    [
+                        f"'{name}' (ID: {collection_id})"
+                        for collection_id, name in available_collections
+                    ]
+                )
+                if available_collections
+                else "None"
             )
             # Add or append to collection_id description
             if "properties" in schema and "collection_id" in schema["properties"]:
@@ -76,29 +79,54 @@ class LLMToolKnowledgeRetriever(models.Model):
             similarity_cutoff: Minimum semantic similarity threshold (0.0-1.0) for including results. Higher values (e.g., 0.7) return only highly relevant results.
         """
         _logger.info(
-            f"Executing Knowledge Retriever with: query={query}, collection_id={collection_id}, top_k={top_k}, top_n={top_n}, similarity_cutoff={similarity_cutoff}"
+            "Executing Knowledge Retriever for collection_id=%s, top_k=%s, top_n=%s, similarity_cutoff=%s",
+            collection_id,
+            top_k,
+            top_n,
+            similarity_cutoff,
         )
         collection = None
         if collection_id:
-            collection = self.env["llm.knowledge.collection"].browse(collection_id)
+            try:
+                parsed_id = int(collection_id)
+            except (TypeError, ValueError):
+                parsed_id = 0
+            if parsed_id > 0:
+                collection = self.env["llm.knowledge.collection"].browse(parsed_id)
 
         if not collection:
             raise ValueError("Collection not found")
 
-        search_limit = top_n * top_k * 2
-
         chunk_model = self.env["llm.knowledge.chunk"]
-        chunks = chunk_model.search(
-            args=[("embedding", "=", query)],
-            limit=search_limit,
-            collection_id=collection.id,
-            query_min_similarity=similarity_cutoff,
+        secured = chunk_model.llm_secure_semantic_search(
+            query=query,
+            collection=collection,
+            resource_limit=top_n,
+            chunks_per_resource=top_k,
+            similarity_cutoff=similarity_cutoff,
         )
+        result_data = []
+        for item in secured["results"]:
+            chunk = item["chunk"]
+            result_data.append(
+                {
+                    "content": chunk.content,
+                    "resource_name": chunk.resource_id.name,
+                    "resource_id": chunk.resource_id.id,
+                    "chunk_id": chunk.id,
+                    "chunk_name": chunk.name,
+                    "similarity": round(item["score"], 4),
+                    "similarity_percentage": f"{int(item['score'] * 100)}%",
+                }
+            )
 
-        result_data = self._process_search_results(
-            chunks=chunks,
-            top_k=top_k,
-            top_n=top_n,
+        can_read_model = self.env["llm.model"].check_access_rights(
+            "read", raise_exception=False
+        )
+        embedding_model_name = (
+            collection.embedding_model_id.name
+            if can_read_model and collection.embedding_model_id
+            else "Unknown"
         )
 
         return {
@@ -107,9 +135,9 @@ class LLMToolKnowledgeRetriever(models.Model):
             "collection_id": collection.id,
             "results": result_data,
             "total_chunks": len(result_data),
-            "embedding_model": collection.embedding_model_id.name
-            if collection.embedding_model_id
-            else "Unknown",
+            "incomplete": secured["incomplete"],
+            "examined_candidates": secured["examined_candidates"],
+            "embedding_model": embedding_model_name,
         }
 
     def _group_chunks_by_resource(self, chunks):

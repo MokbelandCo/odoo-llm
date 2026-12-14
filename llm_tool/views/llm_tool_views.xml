@@ -14,8 +14,11 @@
                 <field name="always_include" />
                 <field name="active" />
                 <field name="requires_user_consent" />
+                <field name="auto_update" optional="hide" />
                 <field name="read_only_hint" optional="hide" />
                 <field name="destructive_hint" optional="hide" />
+                <field name="idempotent_hint" optional="hide" />
+                <field name="open_world_hint" optional="hide" />
             </tree>
         </field>
     </record>
@@ -34,13 +37,16 @@
                 placeholder="e.g. retrieve_records"
               /></h1>
                     </div>
-                    <group>
-                        <group string="Basic Configuration">
+                    <group name="main_configuration">
+                        <group name="basic_configuration" string="Basic Configuration">
                             <field name="implementation" />
+                            <field
+                name="title"
+                placeholder="Human-readable title for the tool"
+              />
                             <field name="default" />
                             <field name="always_include" />
                             <field name="active" />
-                            <field name="requires_user_consent" />
                             <field
                 name="auto_update"
                 invisible="implementation != 'function'"
@@ -53,25 +59,23 @@
                 domain="[('state', '!=', False)]"
               />
                         </group>
-                        <group string="Tool Annotations">
-                            <field
-                name="title"
-                placeholder="Human-readable title for the tool"
-              />
-
+                    </group>
+                    <group name="security_and_safety">
+                        <group name="access_control" string="Access Control">
+                            <field name="category" />
+                            <field name="requires_user_consent" />
+                        </group>
+                        <group name="execution_safety" string="Execution Safety">
                             <field name="read_only_hint" />
-                            <field
-                name="idempotent_hint"
-                invisible="read_only_hint"
-              />
                             <field
                 name="destructive_hint"
                 invisible="read_only_hint"
               />
+                            <field
+                name="idempotent_hint"
+                invisible="read_only_hint"
+              />
                             <field name="open_world_hint" />
-                        </group>
-                        <group string="Access Control">
-                            <field name="category" />
                         </group>
                     </group>
                     <notebook>

@@ -1,3 +1,14 @@
+17.0.1.2.0 (2026-12-05)
+~~~~~~~~~~~~~~~~~~~~~~~
+
+* [ADD] Authentication scope on HTTP servers: Shared (default, existing servers) or Per user
+* [ADD] Per-user OAuth (authorization code + PKCE) and personal Bearer grants, encrypted at rest
+* [ADD] Single-use OAuth state bound to server, user and browser session
+* [ADD] Per-user tool discovery and visibility, HTTP sessions cached per grant
+* [ADD] Signed actor propagation from chat requests to background work, failing closed
+* [ADD] My MCP Connections menu, admin User Connections tab with Revoke
+* [IMP] Serialized per-user refresh with rotated tokens committed on their own
+
 17.0.1.1.0 (2026-09-09)
 ~~~~~~~~~~~~~~~~~~~~~~~
 

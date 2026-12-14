@@ -264,6 +264,9 @@ class LLMThread(models.Model):
                     # No user message in prepended messages either
                     raise
 
+        auto_name_turn = self._can_auto_name_thread()
+        auto_name_initial_title = self.name if auto_name_turn else None
+
         # Continue generation loop
         while self._should_continue(last_message):
             if last_message.llm_role in ("user", "tool"):
@@ -272,16 +275,41 @@ class LLMThread(models.Model):
                 else:
                     # Generate assistant response
                     last_message = yield from self._generate_assistant_response()
+                    if (
+                        last_message
+                        and last_message.llm_role == "assistant"
+                        and not last_message.is_error
+                        and not last_message.has_tool_calls()
+                        and self.auto_name_pending
+                    ):
+                        self.sudo().write({"auto_name_pending": False})
             elif last_message.llm_role == "assistant" and last_message.has_tool_calls():
                 # Execute ALL tool calls from assistant message
                 tool_calls = last_message.get_tool_calls()
+                exec_thread = (
+                    self.with_context(
+                        llm_auto_name_turn=True,
+                        llm_auto_name_initial_title=auto_name_initial_title,
+                    )
+                    if auto_name_turn
+                    else self
+                )
                 for tool_call in tool_calls:
-                    tool_message = yield from self._execute_tool_call(
+                    title_before = self.sudo().name
+                    tool_message = yield from exec_thread._execute_tool_call(
                         tool_call,
                         last_message,
                     )
                     last_message = tool_message
                     self.env.cr.commit()
+                    self.invalidate_recordset(["name", "auto_name_pending"])
+                    title_after = self.sudo().name
+                    if title_after and title_after != title_before:
+                        yield {
+                            "type": "thread_title_updated",
+                            "thread_id": self.id,
+                            "name": title_after,
+                        }
             else:
                 _logger.info(
                     f"Breaking loop. Last message role: {last_message.llm_role}, "
@@ -338,11 +366,21 @@ class LLMThread(models.Model):
 
     def _prepare_chat_kwargs(self, message_history, use_streaming):
         """Prepare chat kwargs for provider. Can be overridden by extensions."""
+        tools = self._get_effective_tools()
+        prepend_messages = self.get_prepend_messages()
+        if (
+            self._can_auto_name_thread()
+            and tools.filtered(lambda t: t.name == "rename_current_thread")
+        ):
+            prepend_messages = self.provider_id._append_system_instruction(
+                prepend_messages,
+                self._get_auto_name_instruction(),
+            )
         return {
             "messages": message_history,
-            "tools": self._get_effective_tools(),
+            "tools": tools,
             "stream": use_streaming,
-            "prepend_messages": self.get_prepend_messages(),
+            "prepend_messages": prepend_messages,
         }
 
     def get_llm_messages(self, limit=25):
