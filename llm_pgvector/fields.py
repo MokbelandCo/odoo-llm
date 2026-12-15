@@ -33,7 +33,14 @@ class PgVector(fields.Field):
             return None
 
         try:
-            return Vector._to_db(value, self.dimension)
+            if self.dimension is not None and len(value) != self.dimension:
+                raise ValueError(
+                    f"expected {self.dimension} dimensions, not {len(value)}"
+                )
+            try:
+                return Vector._to_db(value, self.dimension)
+            except TypeError:
+                return Vector._to_db(value)
         except (ValueError, TypeError) as e:
             _logger.warning("Error converting vector: %s. Returning NULL.", e)
             return None
