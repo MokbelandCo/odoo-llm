@@ -181,9 +181,11 @@ class MCPController(http.Controller):
                 and not request.env.user._is_public()
                 else None
             )
+            Session = request.env["llm.mcp.session"]
+            if authenticated_user_id:
+                Session = Session.with_user(authenticated_user_id)
             session = (
-                request.env["llm.mcp.session"]
-                .sudo()
+                Session.sudo()
                 .create_new_session(
                     user_id=authenticated_user_id,
                     server_config=config,
