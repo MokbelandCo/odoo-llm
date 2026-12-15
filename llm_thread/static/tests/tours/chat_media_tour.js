@@ -65,7 +65,6 @@ function installMediaMocks() {
 }
 
 registry.category("web_tour.tours").add("llm_thread_chat_media_tour", {
-  test: true,
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     {
@@ -150,7 +149,6 @@ registry.category("web_tour.tours").add("llm_thread_chat_media_tour", {
 });
 
 registry.category("web_tour.tours").add("llm_thread_chat_media_popup_tour", {
-  test: true,
   url: "/web",
   steps: () => [
     {

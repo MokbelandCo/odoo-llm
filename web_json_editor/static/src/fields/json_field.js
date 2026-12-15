@@ -195,10 +195,14 @@ JsonEditorField.props = {
 };
 
 // Register the field widget.
-registry.category("fields").add("json_editor", {
+const jsonEditorFieldDef = {
   component: JsonEditorField,
-  supportedTypes: ["text", "char", "json", "jsonb"],
+  supportedTypes: ["text", "char", "json"],
   extractProps: ({ options }) => ({
     nodeOptions: options,
   }),
-});
+};
+registry.category("fields").add("json_editor", jsonEditorFieldDef);
+if (!registry.category("fields").contains("jsonb")) {
+  registry.category("fields").add("jsonb", jsonEditorFieldDef);
+}

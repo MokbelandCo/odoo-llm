@@ -5,6 +5,7 @@ import { Deferred } from "@web/core/utils/concurrency";
 import { reactive } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { rpc } from "@web/core/network/rpc";
+import { user } from "@web/core/user";
 
 /**
  * LLM Store Service - Integrates with existing mail.store
@@ -16,7 +17,6 @@ export const llmStoreService = {
     "bus_service",
     "mail.store",
     "notification",
-    "company",
   ],
 
   start(
@@ -26,7 +26,6 @@ export const llmStoreService = {
       bus_service,
       "mail.store": mailStore,
       notification,
-      company,
     }
   ) {
     const llmStore = reactive({
@@ -259,7 +258,7 @@ export const llmStoreService = {
         if (attachmentIds.length > 0) {
           params.set("attachment_ids", attachmentIds.join(","));
         }
-        const companyIds = company.activeCompanyIds || [];
+        const companyIds = (user.activeCompanies || []).map((c) => c.id);
         if (companyIds.length) {
           params.set("allowed_company_ids", companyIds.join(","));
         }

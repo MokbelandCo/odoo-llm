@@ -6,7 +6,6 @@ import { stepUtils } from "@web_tour/tour_service/tour_utils";
 const SECTION = ".o_group[name=openai_chat], div[name=openai_chat]";
 
 registry.category("web_tour.tours").add("llm_openai_model_form_tour", {
-  test: true,
   steps: () => [
     {
       content: "OpenAI model form offers the capability probe",

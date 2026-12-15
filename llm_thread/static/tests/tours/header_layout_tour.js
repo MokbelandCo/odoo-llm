@@ -28,7 +28,6 @@ function settingToggles(container) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_header_layout_tour", {
-  test: true,
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     {

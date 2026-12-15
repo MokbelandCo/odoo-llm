@@ -18,7 +18,6 @@ function toolInput(name) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_tool_selection_tour", {
-  test: true,
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     {

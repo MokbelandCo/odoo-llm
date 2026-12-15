@@ -15,7 +15,6 @@ function tagNames() {
 }
 
 registry.category("web_tour.tours").add("llm_assistant_tool_selection_tour", {
-  test: true,
   url: "/web#action=llm_assistant.action_llm_assistant",
   steps: () => [
     {

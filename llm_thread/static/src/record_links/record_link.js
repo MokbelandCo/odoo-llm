@@ -1,6 +1,6 @@
 /** @odoo-module **/
 
-import { RPCError } from "@web/core/network/rpc_service";
+import { RPCError } from "@web/core/network/rpc";
 import { _t } from "@web/core/l10n/translation";
 
 export const LLM_RECORD_LINK_SELECTOR = "a.o_llm_record_link";

@@ -9,7 +9,6 @@ function assert(condition, message) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_popup_and_title_sync_tour", {
-  test: true,
   steps: () => [
     {
       content: "Wait for full-screen LLM Chat container and seeded message",

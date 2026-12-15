@@ -9,7 +9,6 @@ function assert(condition, message) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_mobile_popup_viewport_tour", {
-  test: true,
   steps: () => [
     {
       content: "Wait for AI systray toggler",

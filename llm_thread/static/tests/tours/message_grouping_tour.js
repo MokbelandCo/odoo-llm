@@ -17,7 +17,6 @@ function findMessageByText(messages, snippet) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_message_grouping_tour", {
-  test: true,
   steps: () => [
     {
       content: "Wait for LLM Chat container and messages to load",

@@ -16,7 +16,6 @@ function getLongAssistantMessage(root) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_compact_ui_and_tool_rows_tour", {
-  test: true,
   steps: () => [
     {
       content: "Wait for full-screen LLM Chat container and seeded messages",

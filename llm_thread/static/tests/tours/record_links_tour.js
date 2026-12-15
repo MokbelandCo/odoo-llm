@@ -42,7 +42,6 @@ function assertBreadcrumbs(expected) {
 }
 
 registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
-  test: true,
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     // Full-screen chat: restored history renders the inline and fallback links.
