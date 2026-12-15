@@ -148,6 +148,21 @@ class MailMessage(models.Model):
         "only: never sent to the browser; read and written with sudo.",
     )
 
+    def _search(self, domain, offset=0, limit=None, order=None, *, bypass_access=False, **kwargs):
+        # Odoo 19's mail.message._search() executes query.select(...) for non-superusers
+        # after flushing only core mail.message fields; flush stored LLM fields so
+        # newly posted/updated messages in the same transaction are visible to SQL domains.
+        if not self.env.is_superuser() and not bypass_access:
+            self.flush_model(["llm_role", "is_error"])
+        return super()._search(
+            domain,
+            offset=offset,
+            limit=limit,
+            order=order,
+            bypass_access=bypass_access,
+            **kwargs,
+        )
+
     @api.depends("subtype_id")
     def _compute_llm_role(self):
         """Compute the LLM role for messages based on their subtype."""

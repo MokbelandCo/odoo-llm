@@ -7,7 +7,6 @@ from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
 from odoo.orm.environments import Transaction
 from odoo.sql_db import db_connect
-from odoo.tests.test_cursor import TestCursor
 
 from .llm_mcp_http_client import (
     MCPAuthError,
@@ -247,7 +246,7 @@ class LLMMCPUserCredential(models.Model):
 
     def _use_savepoint(self):
         written_here = set(self.ids) & self._written_in_transaction(self.env.cr)
-        return isinstance(self.env.cr, TestCursor) or getattr(self.env.cr.commit, "__name__", None) == "forbidden" or bool(written_here)
+        return getattr(self.env.cr.commit, "__name__", None) == "forbidden" or bool(written_here)
 
     @staticmethod
     def _is_expiry_fresh(token_expiry):

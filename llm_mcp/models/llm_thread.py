@@ -1,4 +1,3 @@
-from odoo.tests.test_cursor import TestCursor
 import json
 import logging
 
@@ -270,7 +269,7 @@ class LLMThread(models.Model):
                         )
                     )
                 if not odoo_tools.config["test_enable"]:
-                    if not isinstance(self.env.cr, TestCursor) and getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+                    if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
                 yield {"type": "message_create", "message": msg.to_store_format()}
                 yield event
                 return msg
@@ -338,7 +337,7 @@ class LLMThread(models.Model):
                 )
             )
         if not odoo_tools.config["test_enable"]:
-            if not isinstance(self.env.cr, TestCursor) and getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+            if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
         yield {"type": "message_create", "message": msg.to_store_format()}
         yield event
         return msg
@@ -366,7 +365,7 @@ class LLMThread(models.Model):
                 )
             )
         if not odoo_tools.config["test_enable"]:
-            if not isinstance(self.env.cr, TestCursor) and getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+            if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
         yield {"type": "message_create", "message": msg.to_store_format()}
         yield event
         return msg

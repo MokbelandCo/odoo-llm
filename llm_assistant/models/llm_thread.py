@@ -1,4 +1,3 @@
-from odoo.tests.test_cursor import TestCursor
 import logging
 
 from odoo import _, api, fields, models
@@ -308,7 +307,7 @@ class LLMThread(models.Model):
                         last_message,
                     )
                     last_message = tool_message
-                    if not isinstance(self.env.cr, TestCursor) and getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+                    if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
                     self.invalidate_recordset(["name", "auto_name_pending"])
                     title_after = self.sudo().name
                     if title_after and title_after != title_before:
@@ -527,14 +526,14 @@ class LLMThread(models.Model):
                 )
                 self._store_provider_state(message, provider_state)
                 # Commit to ensure message is saved before tool execution
-                if not isinstance(self.env.cr, TestCursor) and getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+                if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
                 yield {"type": "message_create", "message": message.to_store_format()}
             else:
                 # Update existing message with tool calls
                 message.write({"body_json": body_json})
                 self._store_provider_state(message, provider_state)
                 # Commit to ensure update is saved
-                if not isinstance(self.env.cr, TestCursor) and getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+                if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
                 yield {"type": "message_update", "message": message.to_store_format()}
         elif message and accumulated_content:
             # Final update for assistant message without tool calls
