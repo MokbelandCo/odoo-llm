@@ -8,14 +8,20 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "19.0.1.0.0",
+    "version": "19.0.1.5.0",
     "depends": ["llm", "llm_tool", "llm_training"],
     "external_dependencies": {
         "python": ["openai"],
     },
     "data": [
         "data/llm_publisher.xml",
+        "views/llm_model_views.xml",
     ],
+    "assets": {
+        "web.assets_tests": [
+            "llm_openai/static/tests/tours/**/*",
+        ],
+    },
     "images": [
         "static/description/banner.jpeg",
     ],

@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<templates xml:space="preserve">
+    <t
+        t-name="llm_mcp.LLMToolMessage"
+        t-inherit="llm_thread.LLMToolMessage"
+        t-inherit-mode="extension"
+    >
+        <xpath expr="//div[hasclass('o_llm_tool_result_header')]" position="after">
+            <div
+                t-if="mcpConnectionRequest"
+                class="o_llm_mcp_connect_card card border-primary mb-2"
+            >
+                <div class="card-body py-2 px-3">
+                    <div class="d-flex align-items-center justify-content-between mb-1">
+                        <strong>
+                            <i class="fa fa-plug me-1 text-primary" aria-hidden="true" />
+                            <t t-esc="mcpConnectionRequest.client_name" />
+                        </strong>
+                        <span class="badge text-bg-info">
+                            <t t-esc="mcpConnectionRequest.state" />
+                        </span>
+                    </div>
+                    <p
+                        t-if="mcpConnectionRequest.client_description"
+                        class="text-muted small mb-2"
+                    >
+                        <t t-esc="mcpConnectionRequest.client_description" />
+                    </p>
+                    <p t-if="isMcpConnectionPending" class="small mb-2">
+                        Authentication is required with your own account to continue.
+                        Click <strong>Connect</strong> to authorize securely.
+                    </p>
+                    <div
+                        t-if="mcpCardState.error"
+                        class="alert alert-danger py-1 px-2 small mb-2"
+                        role="alert"
+                    >
+                        <t t-esc="mcpCardState.error" />
+                    </div>
+                    <div t-if="isMcpConnectionPending" class="d-flex gap-2">
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary o_llm_mcp_connect_btn"
+                            t-att-disabled="mcpCardState.busy"
+                            t-on-click="onClickMcpConnect"
+                        >
+                            <i class="fa fa-sign-in me-1" aria-hidden="true" />
+                            Connect
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-outline-secondary o_llm_mcp_deny_btn"
+                            t-att-disabled="mcpCardState.busy"
+                            t-on-click="onClickMcpDenyConnection"
+                        >
+                            Decline
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div
+                t-if="mcpInstallRequest"
+                class="o_llm_mcp_install_card card border-warning mb-2"
+            >
+                <div class="card-body py-2 px-3">
+                    <div class="d-flex align-items-center justify-content-between mb-1">
+                        <strong>
+                            <i class="fa fa-plus-circle me-1 text-warning" aria-hidden="true" />
+                            Install MCP Plugin: <t t-esc="mcpInstallRequest.server_name" />
+                        </strong>
+                        <span class="badge text-bg-warning">
+                            <t t-esc="mcpInstallRequest.scope_label" />
+                        </span>
+                    </div>
+                    <ul class="list-unstyled small mb-2">
+                        <li>
+                            <strong>URL:</strong> <t t-esc="mcpInstallRequest.server_url" />
+                        </li>
+                        <li>
+                            <strong>Transport:</strong> <t t-esc="mcpInstallRequest.transport" />
+                            | <strong>Auth:</strong> <t t-esc="mcpInstallRequest.auth_type" />
+                        </li>
+                        <li t-if="mcpInstallRequest.requested_permissions">
+                            <strong>Permissions / Scope:</strong>
+                            <t t-esc="mcpInstallRequest.requested_permissions" />
+                        </li>
+                    </ul>
+                    <div
+                        t-if="mcpCardState.error"
+                        class="alert alert-danger py-1 px-2 small mb-2"
+                        role="alert"
+                    >
+                        <t t-esc="mcpCardState.error" />
+                    </div>
+                    <div t-if="isMcpInstallPending" class="d-flex gap-2">
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary o_llm_mcp_install_confirm_btn"
+                            t-att-disabled="mcpCardState.busy"
+                            t-on-click="onClickMcpConfirmInstall"
+                        >
+                            <i class="fa fa-check me-1" aria-hidden="true" />
+                            Confirm Install
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-outline-secondary o_llm_mcp_install_deny_btn"
+                            t-att-disabled="mcpCardState.busy"
+                            t-on-click="onClickMcpDenyInstall"
+                        >
+                            Decline
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </xpath>
+    </t>
+</templates>

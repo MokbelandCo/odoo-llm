@@ -12,9 +12,27 @@ class LLMResource(models.Model):
     _inherit = ["mail.thread", "mail.activity.mixin"]
     _order = "id desc"
     _unique_resource_reference = models.Constraint(
-        "UNIQUE(model_id, res_id, security_scope)",
-        "A resource already exists for this record and security scope.",
+        'UNIQUE(model_id, res_id, security_scope)',
+        'A resource already exists for this record and security scope.',
     )
+
+    def _auto_init(self):
+        # Drop legacy 2-column unique constraint before super() creates the 3-column one.
+        self.env.cr.execute(
+            """
+            SELECT pg_get_constraintdef(c.oid)
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            WHERE t.relname = %s AND c.conname = %s
+            """,
+            (self._table, f"{self._table}_unique_resource_reference"),
+        )
+        row = self.env.cr.fetchone()
+        if row and "security_scope" not in row[0]:
+            self.env.cr.execute(
+                f'ALTER TABLE "{self._table}" DROP CONSTRAINT IF EXISTS "{self._table}_unique_resource_reference"'
+            )
+        return super()._auto_init()
 
     name = fields.Char(
         string="Name",

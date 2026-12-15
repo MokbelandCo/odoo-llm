@@ -13,7 +13,7 @@ MOCK_SERVER = os.path.join(os.path.dirname(__file__), "mock_mcp_stdio_server.py"
 
 @tagged("post_install", "-at_install")
 class TestLLMMCPClient(TransactionCase):
-    """19.0 MCP client: stdio JSON-RPC against a local mock MCP server."""
+    """Ported MCP client: stdio JSON-RPC against a local mock MCP server."""
 
     @classmethod
     def setUpClass(cls):
@@ -219,7 +219,7 @@ class TestLLMMCPClient(TransactionCase):
                 "expires_in": 3600,
             }
         )
-        self.assertEqual(server.get_http_access_token(), "tok-1")
+        self.assertEqual(server._mcp_access_token(), "tok-1")
         self.assertEqual(server.oauth_refresh_token, "ref-1")
         self.assertTrue(server.oauth_token_expiry)
 

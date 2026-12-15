@@ -28,11 +28,15 @@ class LLMToolKnowledgeRetriever(models.Model):
         schema = super().get_input_schema()
         if self.implementation == "knowledge_retriever":
             available_collections = self._get_available_collections()
-            collections_description = ", ".join(
-                [
-                    f"'{name}' (ID: {collection_id})"
-                    for collection_id, name in available_collections
-                ]
+            collections_description = (
+                ", ".join(
+                    [
+                        f"'{name}' (ID: {collection_id})"
+                        for collection_id, name in available_collections
+                    ]
+                )
+                if available_collections
+                else "None"
             )
             # Add or append to collection_id description
             if "properties" in schema and "collection_id" in schema["properties"]:
@@ -75,11 +79,20 @@ class LLMToolKnowledgeRetriever(models.Model):
             similarity_cutoff: Minimum semantic similarity threshold (0.0-1.0) for including results. Higher values (e.g., 0.7) return only highly relevant results.
         """
         _logger.info(
-            f"Executing Knowledge Retriever with: query={query}, collection_id={collection_id}, top_k={top_k}, top_n={top_n}, similarity_cutoff={similarity_cutoff}"
+            "Executing Knowledge Retriever for collection_id=%s, top_k=%s, top_n=%s, similarity_cutoff=%s",
+            collection_id,
+            top_k,
+            top_n,
+            similarity_cutoff,
         )
         collection = None
         if collection_id:
-            collection = self.env["llm.knowledge.collection"].browse(collection_id)
+            try:
+                parsed_id = int(collection_id)
+            except (TypeError, ValueError):
+                parsed_id = 0
+            if parsed_id > 0:
+                collection = self.env["llm.knowledge.collection"].browse(parsed_id)
 
         if not collection:
             raise ValueError("Collection not found")
@@ -107,6 +120,13 @@ class LLMToolKnowledgeRetriever(models.Model):
                 }
             )
 
+        can_read_model = self.env["llm.model"].has_access("read")
+        embedding_model_name = (
+            collection.embedding_model_id.name
+            if can_read_model and collection.embedding_model_id
+            else "Unknown"
+        )
+
         return {
             "query": query,
             "collection": collection.name,
@@ -115,9 +135,7 @@ class LLMToolKnowledgeRetriever(models.Model):
             "total_chunks": len(result_data),
             "incomplete": secured["incomplete"],
             "examined_candidates": secured["examined_candidates"],
-            "embedding_model": collection.embedding_model_id.name
-            if collection.embedding_model_id
-            else "Unknown",
+            "embedding_model": embedding_model_name,
         }
 
     def _group_chunks_by_resource(self, chunks):

@@ -3,6 +3,11 @@
 import { LLMToolMessage } from "../components/llm_tool_message/llm_tool_message";
 import { Message } from "@mail/core/common/message";
 import { Message as MessageModel } from "@mail/core/common/message_model";
+import {
+  computeThreadToolGrouping,
+  getMessagePlainText,
+  isCompactToolOnlyMessage,
+} from "@llm_thread/utils/tool_grouping";
 import { patch } from "@web/core/utils/patch";
 
 /**
@@ -52,57 +57,86 @@ patch(Message.prototype, {
   },
 
   /**
-   * Add LLM-specific CSS classes
+   * True when this message should render only compact tool row(s), without
+   * avatar, sender header, standard message bubble, or message hover actions.
    */
-  get className() {
-    let className = super.className || "";
+  get isCompactToolOnlyMessage() {
+    return isCompactToolOnlyMessage(this.props.message);
+  },
 
+  /**
+   * Return true when an assistant message has visible text beyond tool calls.
+   */
+  get hasAssistantVisibleText() {
+    return this.isLLMMessage && getMessagePlainText(this.props.message) !== "";
+  },
+
+  /**
+   * Pair each tool call on this assistant message with its matching tool result
+   * message(s) by stable tool_call_id (never by tool name).
+   */
+  get pairedToolRows() {
+    if (!this.hasToolCalls) {
+      return [];
+    }
+    const calls = this.props.message?.body_json?.tool_calls || [];
+    const threadMessages =
+      this.props.thread?.nonEmptyMessages ||
+      this.props.message?.thread?.nonEmptyMessages ||
+      [];
+    const grouping = computeThreadToolGrouping(threadMessages);
+    return calls.map((toolCall, idx) => {
+      const callId = toolCall?.id ? String(toolCall.id) : `call_${this.props.message.id}_${idx}`;
+      return {
+        callId,
+        toolCall,
+        toolMessage: grouping.toolMessageByCallId.get(callId) || null,
+        attempts: grouping.toolAttemptsByCallId.get(callId) || [],
+      };
+    });
+  },
+
+  /**
+   * Add LLM-specific CSS classes to Odoo 17's mail.Message attClass map.
+   */
+  get attClass() {
+    const res = super.attClass;
     if (this.isLLMMessage) {
-      className += " o-llm-message";
-
+      res["o-llm-message"] = true;
       if (this.llmRole) {
-        className += ` o-llm-message-${this.llmRole}`;
+        res[`o-llm-message-${this.llmRole}`] = true;
       }
-
-      // Add streaming class for assistant messages that are still being generated
+      if (this.isCompactToolOnlyMessage) {
+        res["o-llm-message-tool-compact"] = true;
+        res["mt-2"] = false;
+        res["py-1"] = false;
+      }
       if (this.llmRole === "assistant" && this.props.message?.isPending) {
-        className += " o-llm-message-streaming";
+        res["o-llm-message-streaming"] = true;
       }
     }
-
-    return className;
+    return res;
   },
 });
 
 /**
  * PATCH 3: Message Model (Data Layer)
- * Patches the Message data model to handle LLM-specific isEmpty computation
- * This ensures LLM messages with tool calls or body_json are never filtered out
- * NOTE: This is NOT the component - this is the data model that holds message data
+ * Odoo 17 uses an isEmpty getter (18.0 used computeIsEmpty).
+ * Keep LLM tool/assistant payloads visible in the thread.
  */
 patch(MessageModel.prototype, {
-  /**
-   * Override computeIsEmpty for LLM messages with tool calls or body_json
-   * @returns {Boolean} True if message is empty
-   */
-  computeIsEmpty() {
-    // For LLM messages, apply custom logic
+  get isEmpty() {
     if (this.model === "llm.thread") {
-      // Assistant messages with tool calls are never empty
       if (
         this.llm_role === "assistant" &&
         this.body_json?.tool_calls?.length > 0
       ) {
         return false;
       }
-
-      // Tool messages with body_json are never empty
       if (this.llm_role === "tool" && this.body_json) {
         return false;
       }
     }
-
-    // Use original computation for other messages
-    return super.computeIsEmpty();
+    return super.isEmpty;
   },
 });

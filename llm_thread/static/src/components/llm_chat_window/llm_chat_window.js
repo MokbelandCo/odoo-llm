@@ -59,7 +59,7 @@ export class LLMChatWindow extends Component {
   get attClass() {
     return {
       "o-folded": this.props.window.folded && !this.isSmall,
-      "o-mobile w-100 h-100": this.isSmall,
+      "o-mobile w-100": this.isSmall,
       "o-focused": this.popupHub.focusedThreadId === this.props.window.threadId,
     };
   }

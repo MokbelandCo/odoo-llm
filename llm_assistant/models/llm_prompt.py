@@ -133,18 +133,25 @@ class LLMPrompt(models.Model):
         store=True,
     )
 
-    _name_unique = models.Constraint(
-        "UNIQUE(name)",
-        "The prompt name must be unique.",
-    )
+    _sql_constraints = [
+        ("name_unique", "UNIQUE(name)", "The prompt name must be unique."),
+    ]
 
     @api.model_create_multi
     def create(self, vals_list):
         prompts = super().create(vals_list)
+        to_sync = self.browse()
+        for prompt, vals in zip(prompts, vals_list):
+            if not vals.get("arguments_json"):
+                to_sync |= prompt
+        if to_sync:
+            to_sync._ensure_arguments_sync()
         return prompts
 
     def write(self, vals):
         result = super().write(vals)
+        if "template" in vals:
+            self._ensure_arguments_sync()
         return result
 
     def copy(self, default=None):

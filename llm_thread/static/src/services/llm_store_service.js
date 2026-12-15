@@ -4,15 +4,31 @@ import { _t } from "@web/core/l10n/translation";
 import { Deferred } from "@web/core/utils/concurrency";
 import { reactive } from "@odoo/owl";
 import { registry } from "@web/core/registry";
+import { rpc } from "@web/core/network/rpc";
 
 /**
  * LLM Store Service - Integrates with existing mail.store
  * Provides LLM-specific functionality without breaking mail components
  */
 export const llmStoreService = {
-  dependencies: ["orm", "mail.store", "notification"],
+  dependencies: [
+    "orm",
+    "bus_service",
+    "mail.store",
+    "notification",
+    "company",
+  ],
 
-  start(env, { orm, "mail.store": mailStore, notification }) {
+  start(
+    env,
+    {
+      orm,
+      bus_service,
+      "mail.store": mailStore,
+      notification,
+      company,
+    }
+  ) {
     const llmStore = reactive({
       // NOTE: Threads are now loaded via standard mail.store, no need for separate Map
       // Map<id, LLMModel>
@@ -52,9 +68,103 @@ export const llmStoreService = {
           );
       },
 
-      // LLM-specific methods using standard fetchData approach
+      _many2oneValue(value) {
+        if (!value) {
+          return false;
+        }
+        if (Array.isArray(value)) {
+          return { id: value[0], name: value[1] };
+        }
+        if (typeof value === "object" && value.id) {
+          return value;
+        }
+        return { id: value };
+      },
+
+      _isChatCapableModel(model) {
+        return ["chat", "multimodal"].includes(model?.model_use);
+      },
+
+      _modelProviderId(model) {
+        return this._many2oneValue(model?.provider_id)?.id;
+      },
+
+      formatLLMThread(record) {
+        const toolIds = (record.tool_ids || []).map((tool) => {
+          if (typeof tool === "object" && tool.id) {
+            return tool;
+          }
+          return { id: tool };
+        });
+        return {
+          id: record.id,
+          model: "llm.thread",
+          name: record.name,
+          write_date: record.write_date,
+          channel_type: "llm_chat",
+          res_model: record.model || record.res_model || false,
+          res_id: record.res_id || false,
+          provider_id: this._many2oneValue(record.provider_id),
+          model_id: this._many2oneValue(record.model_id),
+          tool_ids: toolIds,
+          assistant_id: this._many2oneValue(record.assistant_id),
+          prompt_id: this._many2oneValue(record.prompt_id),
+        };
+      },
+
+      insertLLMThread(record) {
+        return mailStore.Thread.insert(this.formatLLMThread(record));
+      },
+
+      async loadUserThreads() {
+        try {
+          const records = await orm.searchRead(
+            "llm.thread",
+            [["active", "=", true]],
+            [
+              "id",
+              "name",
+              "write_date",
+              "model",
+              "res_id",
+              "provider_id",
+              "model_id",
+              "tool_ids",
+            ]
+          );
+          records.forEach((record) => this.insertLLMThread(record));
+        } catch (error) {
+          console.warn("Could not load LLM threads:", error.message);
+        }
+      },
+
+      async refreshThreadRecord(thread, fields) {
+        if (!thread?.id) {
+          return;
+        }
+        const requested = fields?.length
+          ? fields
+          : [
+              "name",
+              "write_date",
+              "model",
+              "res_id",
+              "provider_id",
+              "model_id",
+              "tool_ids",
+            ];
+        const [data] = await orm.read("llm.thread", [thread.id], requested);
+        if (!data) {
+          return;
+        }
+        Object.assign(thread, this.formatLLMThread({ ...thread, ...data }));
+      },
+
+      insertMailMessage(messageData) {
+        return mailStore.Message.insert(messageData, { html: true });
+      },
+
       async ensureThreadLoaded(threadId) {
-        // Check if thread already exists in mailStore
         let thread = mailStore.Thread.get({
           model: "llm.thread",
           id: threadId,
@@ -62,94 +172,174 @@ export const llmStoreService = {
         if (thread) {
           return thread;
         }
-
-        // Fetch through the standard access-controlled mail.store path.
-        // Never sudo: inaccessible, archived, or deleted threads return null.
         try {
-          thread = await mailStore.Thread.getOrFetch(
-            { model: "llm.thread", id: threadId },
-            ["display_name"]
+          const [record] = await orm.searchRead(
+            "llm.thread",
+            [["id", "=", threadId]],
+            [
+              "id",
+              "name",
+              "write_date",
+              "model",
+              "res_id",
+              "provider_id",
+              "model_id",
+              "tool_ids",
+            ]
           );
+          if (record) {
+            thread = this.insertLLMThread(record);
+          }
         } catch (error) {
-          console.warn(`Thread ${threadId} is not accessible:`, error);
-          return null;
+          console.warn(`Thread ${threadId} not found in mailStore:`, error);
         }
-        if (thread?.model === "llm.thread") {
-          return thread;
-        }
-        console.warn(`Thread ${threadId} not found in mailStore`);
-        return null;
+        return thread || null;
       },
 
-      async sendLLMMessage(threadId, content, attachmentIds = []) {
-        if (!threadId || (!content?.trim() && attachmentIds.length === 0)) {
-          return;
+      _settleUserPostAck(threadId, result) {
+        const pending = this._pendingUserPostAcks?.get(threadId);
+        if (pending) {
+          this._pendingUserPostAcks.delete(threadId);
+          pending.resolve(result);
         }
+      },
+
+      async sendLLMMessage(threadId, content, attachmentIds = [], options = {}) {
+        if (!threadId || (!content?.trim() && attachmentIds.length === 0)) {
+          return { posted: false };
+        }
+        if (!this._pendingUserPostAcks) {
+          this._pendingUserPostAcks = new Map();
+        }
+        // Close any previous stream before registering the new post ack
+        this.stopStreaming(threadId);
+
+        const ackPromise = new Promise((resolve) => {
+          this._pendingUserPostAcks.set(threadId, { resolve });
+        });
 
         try {
-          await this.startLLMStreaming(threadId, content, attachmentIds);
+          const startResult = await this.startLLMStreaming(
+            threadId,
+            content,
+            attachmentIds,
+            options
+          );
+          if (startResult && typeof startResult.posted === "boolean") {
+            this._settleUserPostAck(threadId, startResult);
+            return startResult;
+          }
+          // If a subclass/patch overrode startLLMStreaming without returning an ack
+          // (e.g. mh_llm_client_tools), wait for handleStreamMessage / stopStreaming.
+          if (!this.eventSources.has(threadId) && this._pendingUserPostAcks.has(threadId)) {
+            this._settleUserPostAck(threadId, { posted: false, error: "stream_not_started" });
+          }
+          return await ackPromise;
         } catch (error) {
           console.error("Error sending LLM message:", error);
+          this._settleUserPostAck(threadId, {
+            posted: false,
+            error: error?.message || String(error),
+          });
           notification.add(
             _t(
               "Could not send your message. Please check your connection and try again."
             ),
             { type: "danger" }
           );
+          return { posted: false, error: error?.message || String(error) };
         }
+      },
+
+      generateStreamParams(threadId, message, attachmentIds = []) {
+        const params = new URLSearchParams({ thread_id: threadId });
+        if (message) {
+          params.set("message", message);
+        }
+        if (attachmentIds.length > 0) {
+          params.set("attachment_ids", attachmentIds.join(","));
+        }
+        const companyIds = company.activeCompanyIds || [];
+        if (companyIds.length) {
+          params.set("allowed_company_ids", companyIds.join(","));
+        }
+        return params;
       },
 
       async startLLMStreaming(threadId, message, attachmentIds = []) {
         this.stopStreaming(threadId);
 
         this.streamingThreads.add(threadId);
+        const expectsUserPost = Boolean(message?.trim() || (attachmentIds && attachmentIds.length > 0));
 
-        try {
-          let url = `/llm/thread/generate?thread_id=${threadId}`;
-          if (message) {
-            url += `&message=${encodeURIComponent(message)}`;
-          }
-          if (attachmentIds.length > 0) {
-            url += `&attachment_ids=${attachmentIds.join(",")}`;
-          }
-          const eventSource = new EventSource(url);
-
-          this.eventSources.set(threadId, eventSource);
-
-          eventSource.onmessage = (event) => {
-            const data = JSON.parse(event.data);
-            this.handleStreamMessage(threadId, data);
+        return new Promise((resolve) => {
+          let settled = false;
+          const settle = (value) => {
+            if (!settled) {
+              settled = true;
+              resolve(value);
+            }
           };
 
-          eventSource.onerror = (error) => {
-            console.error("EventSource error:", error);
+          try {
+            const params = this.generateStreamParams(threadId, message, attachmentIds);
+            const eventSource = new EventSource(`/llm/thread/generate?${params}`);
+            eventSource._llmSettlePost = settle;
+
+            this.eventSources.set(threadId, eventSource);
+
+            eventSource.onmessage = (event) => {
+              const data = JSON.parse(event.data);
+              if (
+                expectsUserPost &&
+                data.type === "message_create" &&
+                data.message?.llm_role === "user"
+              ) {
+                settle({ posted: true, message: data.message });
+              } else if (data.type === "error") {
+                settle({ posted: false, error: data.error || null });
+              } else if (data.type === "done") {
+                settle({ posted: !expectsUserPost });
+              }
+              this.handleStreamMessage(threadId, data);
+            };
+
+            eventSource.onerror = (error) => {
+              console.error("EventSource error:", error);
+              settle({ posted: false, error: "connection_error" });
+              this.stopStreaming(threadId);
+              notification.add(
+                _t(
+                  "Lost connection to AI service. Please try sending your message again."
+                ),
+                {
+                  type: "danger",
+                }
+              );
+            };
+          } catch (error) {
+            console.error("Error starting stream:", error);
+            settle({ posted: false, error: error?.message || String(error) });
             this.stopStreaming(threadId);
             notification.add(
               _t(
-                "Lost connection to AI service. Please try sending your message again."
+                "Could not start AI response. Please check your connection and try again."
               ),
-              {
-                type: "danger",
-              }
+              { type: "danger" }
             );
-          };
-        } catch (error) {
-          console.error("Error starting stream:", error);
-          this.stopStreaming(threadId);
-          notification.add(
-            _t(
-              "Could not start AI response. Please check your connection and try again."
-            ),
-            { type: "danger" }
-          );
-        }
+          }
+        });
       },
 
       stopStreaming(threadId) {
         const eventSource = this.eventSources.get(threadId);
         if (eventSource) {
+          if (typeof eventSource._llmSettlePost === "function") {
+            eventSource._llmSettlePost({ posted: false, error: "stopped" });
+          }
           eventSource.close();
           this.eventSources.delete(threadId);
+          this._settleUserPostAck(threadId, { posted: false, error: "stopped" });
         }
         this.streamingThreads.delete(threadId);
       },
@@ -157,16 +347,10 @@ export const llmStoreService = {
       handleStreamMessage(threadId, data) {
         switch (data.type) {
           case "message_create": {
-            // Handle all messages (user and AI) via EventSource
-            mailStore.insert(
-              { "mail.message": [data.message] },
-              { html: true }
-            );
-
-            // Get the created message and add it to the thread's messages collection
-            const createdMessage = mailStore["mail.message"].get(
-              data.message.id
-            );
+            if (data.message?.llm_role === "user") {
+              this._settleUserPostAck(threadId, { posted: true, message: data.message });
+            }
+            const createdMessage = this.insertMailMessage(data.message);
 
             // Add message to the correct thread's messages collection (not the active thread)
             const createThread = mailStore.Thread.get({
@@ -185,17 +369,12 @@ export const llmStoreService = {
 
           case "message_chunk":
           case "message_update":
-            // Update existing message using standard mail.store.insert() like Odoo does
-            // Use the same pattern as Odoo's standard bus handlers - always use insert
-            // which will update existing messages or create new ones as needed
-            mailStore.insert(
-              { "mail.message": [data.message] },
-              { html: true }
-            );
+            this.insertMailMessage(data.message);
             break;
 
           case "error":
             console.error("Stream error:", data.error);
+            this._settleUserPostAck(threadId, { posted: false, error: data.error || "stream_error" });
             this.stopStreaming(threadId);
             notification.add(data.error || _t("AI response error"), {
               type: "danger",
@@ -203,7 +382,12 @@ export const llmStoreService = {
             break;
 
           case "done":
+            this._settleUserPostAck(threadId, { posted: false, error: "done_without_user_post" });
             this.stopStreaming(threadId);
+            break;
+
+          case "thread_title_updated":
+            this.handleTitleUpdate(data);
             break;
 
           case "tool_called":
@@ -262,10 +446,13 @@ export const llmStoreService = {
       },
 
       async loadLLMTools() {
-        // Load available tools with minimal fields
+        // Optional tools only: Always Include tools are added by the server.
         const tools = await orm.searchRead(
           "llm.tool",
-          [["active", "=", true]],
+          [
+            ["active", "=", true],
+            ["always_include", "=", "no"],
+          ],
           ["id", "name"]
         );
 
@@ -275,7 +462,7 @@ export const llmStoreService = {
       },
 
       // Thread selection using standard Odoo patterns
-      async selectThread(threadId, { setAsDiscuss = true } = {}) {
+      async selectThread(threadId) {
         try {
           // Ensure thread is loaded using standard fetchData
           const thread = await this.ensureThreadLoaded(threadId);
@@ -283,11 +470,7 @@ export const llmStoreService = {
             throw new Error("Thread not found or failed to load");
           }
 
-          // Popup windows pass setAsDiscuss=false so they do not overwrite
-          // the real Discuss conversation or another AI surface.
-          if (setAsDiscuss) {
-            thread.setAsDiscussThread();
-          }
+          thread.setAsDiscussThread(false);
           return thread;
         } catch (error) {
           console.error("Error selecting thread:", error);
@@ -302,12 +485,9 @@ export const llmStoreService = {
       },
 
       // Create new thread with default provider and model
-      async createNewThread({
-        recordModel,
-        recordId,
-        select = true,
-      } = {}) {
-        // Get first available provider and model
+      async createNewThread({ recordModel, recordId, select = true } = {}) {
+        await this.isReady;
+        // Get first available provider and a chat-capable model
         const firstProvider = this.getFirstAvailableProvider();
         const firstModel = this.getFirstAvailableModel();
 
@@ -337,6 +517,7 @@ export const llmStoreService = {
 
         const threadData = {
           name: threadName,
+          auto_name_pending: true,
           provider_id: firstProvider.id,
           model_id: firstModel.id,
         };
@@ -350,7 +531,7 @@ export const llmStoreService = {
         const threadId = await orm.call("llm.thread", "create", [threadData]);
         const createdId = Array.isArray(threadId) ? threadId[0] : threadId;
 
-        // Reload user threads and optionally select the new one as Discuss
+        // Reload user threads and optionally select the new one
         await this.refreshThreadsAndSelect(createdId, { select });
         return createdId;
       },
@@ -361,20 +542,29 @@ export const llmStoreService = {
         return providers.length > 0 ? providers[0] : null;
       },
 
-      // Get first available model
+      // Get first chat/multimodal model (never embeddings)
       getFirstAvailableModel() {
-        const models = Array.from(this.llmModels.values());
-        return models.length > 0 ? models[0] : null;
+        const chatModels = Array.from(this.llmModels.values()).filter((model) =>
+          this._isChatCapableModel(model)
+        );
+        const provider = this.getFirstAvailableProvider();
+        const forProvider = provider
+          ? chatModels.filter(
+              (model) => this._modelProviderId(model) === provider.id
+            )
+          : chatModels;
+        const pool = forProvider.length ? forProvider : chatModels;
+        return (
+          pool.find((model) => model.default) ||
+          pool.find((model) => model.model_use === "multimodal") ||
+          pool[0] ||
+          null
+        );
       },
 
-      // Refresh threads and optionally select specific thread as Discuss
+      // Refresh threads and optionally select specific thread
       async refreshThreadsAndSelect(threadId, { select = true } = {}) {
-        // Re-run init_messaging so the new thread lands in mail.store
-        await mailStore.fetchStoreData("init_messaging");
-
-        // Wait a moment for threads to be populated
-        await new Promise((resolve) => setTimeout(resolve, 100));
-
+        await this.loadUserThreads();
         if (select) {
           await this.selectThread(threadId);
         }
@@ -460,15 +650,43 @@ export const llmStoreService = {
         }
       },
 
+      async getThreadMediaCapabilities(threadId) {
+        if (!threadId) {
+          return {};
+        }
+        return orm.call("llm.thread", "get_composer_media_capabilities", [
+          [threadId],
+        ]);
+      },
+
+      async transcribeVoiceNote(threadId, attachmentId, language = null) {
+        if (!threadId || !attachmentId) {
+          throw new Error("threadId and attachmentId are required");
+        }
+        return orm.call("llm.thread", "transcribe_voice_note", [[threadId]], {
+          attachment_id: attachmentId,
+          language: language || null,
+          keep_recording: true,
+        });
+      },
+
+      async markAnalyzeAudio(threadId, attachmentId) {
+        if (!threadId || !attachmentId) {
+          throw new Error("threadId and attachmentId are required");
+        }
+        return orm.call("llm.thread", "mark_attachment_analyze_audio", [
+          [threadId],
+        ], {
+          attachment_id: attachmentId,
+        });
+      },
+
       // Helper methods for components
       isStreamingThread(threadId) {
         return this.streamingThreads.has(threadId);
       },
 
-      getStreamingStatus(threadId = null) {
-        if (threadId) {
-          return this.isStreamingThread(threadId);
-        }
+      getStreamingStatus() {
         const activeThread = mailStore.discuss?.thread;
         if (activeThread?.model === "llm.thread") {
           return this.isStreamingThread(activeThread.id);
@@ -495,17 +713,35 @@ export const llmStoreService = {
         return [this.loadLLMProviders, this.loadLLMModels, this.loadLLMTools];
       },
 
-      // Initialize LLM store - threads now loaded via standard init_messaging
       async initialize() {
         try {
           const loaders = this.getDataLoaders();
           await Promise.all(loaders.map((loader) => loader.call(this)));
-          // NOTE: LLM threads are now loaded automatically via res.users._init_messaging()
+          await this.loadUserThreads();
           this.isReady.resolve();
         } catch (error) {
           console.error("Error initializing LLM store:", error);
           this.isReady.reject(error);
         }
+      },
+
+      handleTitleUpdate(payload) {
+        if (!payload || !payload.thread_id || typeof payload.name !== "string") {
+          return false;
+        }
+        const name = payload.name.trim();
+        if (!name) {
+          return false;
+        }
+        const thread = mailStore.Thread.get({
+          model: "llm.thread",
+          id: payload.thread_id,
+        });
+        if (!thread) {
+          return false;
+        }
+        thread.name = name;
+        return true;
       },
 
       // Cleanup
@@ -517,7 +753,11 @@ export const llmStoreService = {
       },
     });
 
-    // Initialize LLM data after mailStore is ready (which calls init_messaging)
+    bus_service.subscribe("llm_thread/title_updated", (payload) => {
+      llmStore.handleTitleUpdate(payload);
+    });
+    bus_service.start();
+
     mailStore.isReady.then(() => {
       llmStore.initialize();
     });

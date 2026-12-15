@@ -33,7 +33,11 @@ class MailMessage(models.Model):
                 images = []
                 pdfs = []
 
-            has_attachments = images or pdfs or texts
+            issues = self._get_attachment_issues_for_llm(
+                is_multimodal=is_multimodal,
+                is_audio_model=False,
+            )
+            has_attachments = images or pdfs or texts or issues
 
             if has_attachments:
                 content = []
@@ -68,6 +72,12 @@ class MailMessage(models.Model):
 
                 for txt in texts:
                     text_parts.append(f"--- {txt['name']} ---\n{txt['content']}")
+
+                for issue in issues:
+                    text_parts.append(
+                        f"[Attachment unavailable: {issue['name']} ({issue['mimetype']}) — "
+                        f"{issue['reason']} Do not claim to see its contents.]"
+                    )
 
                 if text_parts:
                     content.append({"type": "text", "text": "\n\n".join(text_parts)})
@@ -131,13 +141,39 @@ class MailMessage(models.Model):
             else:
                 content = ""
 
+            tool_result_content = content
+            if is_multimodal and tool_data.get("_mh_ai_media_attachments"):
+                blocks = [{"type": "text", "text": content}]
+                Attachment = self.env["ir.attachment"]
+                for ref in (tool_data["_mh_ai_media_attachments"] or [])[:4]:
+                    att_id = ref.get("attachment_id") if isinstance(ref, dict) else None
+                    if not att_id:
+                        continue
+                    att = Attachment.browse(int(att_id)).exists()
+                    if not att or not att._filtered_access("read"):
+                        continue
+                    prepared = self._prepare_attachment_image(att)
+                    if prepared.get("status") == "ready":
+                        blocks.append(
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": prepared["mimetype"],
+                                    "data": prepared["data"],
+                                },
+                            }
+                        )
+                if len(blocks) > 1:
+                    tool_result_content = blocks
+
             return {
                 "role": "user",
                 "content": [
                     {
                         "type": "tool_result",
                         "tool_use_id": tool_call_id,
-                        "content": content,
+                        "content": tool_result_content,
                     },
                 ],
             }

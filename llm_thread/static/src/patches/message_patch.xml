@@ -2,40 +2,51 @@
 <templates xml:space="preserve">
     <!-- Extend mail.Message to add LLM-specific message rendering -->
     <t
-    t-name="mail.Message"
-    t-inherit="mail.Message"
-    t-inherit-mode="extension"
-  >
-        <!-- Add LLM-specific content after the main message content -->
-        <xpath
-      expr="//div[hasclass('o-mail-Message-content')]"
-      position="inside"
+        t-name="mail.Message"
+        t-inherit="mail.Message"
+        t-inherit-mode="extension"
     >
-            <!-- Tool Message Display -->
+        <!-- Hide avatar sidebar for compact tool-only rows -->
+        <xpath expr="//div[hasclass('o-mail-Message-sidebar')]" position="attributes">
+            <attribute name="t-if">!isCompactToolOnlyMessage</attribute>
+        </xpath>
+
+        <!-- Hide sender header and timestamp for compact tool-only rows -->
+        <xpath expr="//div[hasclass('o-mail-Message-header')]" position="attributes">
+            <attribute name="t-if">!props.squashed and !isCompactToolOnlyMessage</attribute>
+        </xpath>
+
+        <!-- Hide raw 'Executing ...' text bubble for compact tool-only rows -->
+        <xpath expr="//div[hasclass('o-mail-Message-textContent')]" position="attributes">
+            <attribute name="t-if">!isCompactToolOnlyMessage</attribute>
+        </xpath>
+
+        <!-- Add LLM-specific compact tool rows inside the message content -->
+        <xpath
+            expr="//div[hasclass('o-mail-Message-content')]"
+            position="inside"
+        >
+            <!-- Orphan Tool Message Display (not paired with an assistant tool_call) -->
             <t t-if="isToolMessage">
                 <LLMToolMessage message="message" />
             </t>
 
-            <!-- Assistant Message with Tool Calls -->
+            <!-- Assistant Message with Tool Calls (each paired by stable tool_call_id) -->
             <t t-if="hasToolCalls">
                 <div
-          class="o_llm_tool_calls mt-2 small text-muted border-top pt-2"
-        >
-                    <strong class="me-2">Tools Requested:</strong>
+                    class="o_llm_tool_rows"
+                    t-att-class="{ 'mt-2': hasAssistantVisibleText }"
+                >
                     <t
-            t-foreach="message.body_json.tool_calls"
-            t-as="toolCall"
-            t-key="toolCall.id"
-          >
-                        <span
-              class="badge bg-light text-dark border me-1 mb-1"
-              t-att-title="'ID: ' + toolCall.id"
-            >
-                            <i class="fa fa-cog me-1" aria-hidden="true" />
-                            <t
-                t-esc="toolCall.function and toolCall.function.name or 'Unknown Tool'"
-              />
-                        </span>
+                        t-foreach="pairedToolRows"
+                        t-as="row"
+                        t-key="row.callId"
+                    >
+                        <LLMToolMessage
+                            message="row.toolMessage || message"
+                            toolCall="row.toolCall"
+                            attempts="row.attempts"
+                        />
                     </t>
                 </div>
             </t>

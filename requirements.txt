@@ -23,6 +23,7 @@ numpy
 ollama
 openai
 pgvector
+pillow-heif>=1.0
 pydantic>=2.0.0
 pyyaml
 qdrant-client
