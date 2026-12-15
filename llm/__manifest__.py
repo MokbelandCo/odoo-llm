@@ -13,8 +13,9 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.17.0",  # Last updated: mh-1804 HEIC normalization and image utils
+    "version": "17.0.1.18.0",  # Last updated: mh-1824 pre-create llm_role
     "depends": ["mail", "web"],
+    "pre_init_hook": "pre_init_hook",
     "data": [
         "security/llm_security.xml",
         "security/ir.model.access.csv",

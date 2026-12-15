@@ -1,4 +1,5 @@
 from . import test_thread_access
+from . import test_user_vote_column
 from . import test_record_links
 from . import test_record_links_tour
 from . import test_header_layout_tour

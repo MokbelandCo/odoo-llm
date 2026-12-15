@@ -32,8 +32,9 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.15.0",  # Last updated: mh-1804 voice recorder and audio STT fallback
+    "version": "17.0.1.16.0",  # Last updated: mh-1824 pre-create user_vote
     "depends": ["base", "mail", "web", "llm", "llm_tool"],
+    "pre_init_hook": "pre_init_hook",
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "external_dependencies": {"python": ["emoji", "markdown2"]},
