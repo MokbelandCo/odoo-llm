@@ -13,7 +13,7 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.16.0",  # Last updated: mh-1329 media capabilities
+    "version": "17.0.1.17.0",  # Last updated: mh-1804 HEIC normalization and image utils
     "depends": ["mail", "web"],
     "data": [
         "security/llm_security.xml",
