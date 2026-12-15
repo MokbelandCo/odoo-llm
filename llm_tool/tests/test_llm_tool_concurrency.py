@@ -15,6 +15,17 @@ class TestLLMToolSync(common.TransactionCase):
     def setUp(self):
         super().setUp()
         self.LLMTool = self.env["llm.tool"]
+        orig_registry = dict(getattr(type(self.LLMTool), "_tool_registry", {}))
+        orig_xml_keys = set(getattr(type(self.LLMTool), "_xml_managed_keys", set()))
+        self.addCleanup(
+            setattr, type(self.LLMTool), "_tool_registry", orig_registry
+        )
+        self.addCleanup(
+            setattr, type(self.LLMTool), "_xml_managed_keys", orig_xml_keys
+        )
+        self.LLMTool.search(
+            [("implementation", "=", "function"), ("active", "=", True)]
+        ).write({"active": False})
 
     def _create_tool(self, name, model="res.partner", method=None, **kw):
         """Helper: create a function tool in DB."""

@@ -18,11 +18,17 @@ class TestMcpRecordRetrieverHttp(JsonHttpCase):
         token = uuid.uuid4().hex
         cls.company = cls.env.company
         cls.other_company = cls.env["res.company"].create({"name": "Other %s" % token})
+        user_groups = [cls.env.ref("base.group_user").id]
+        website_designer = cls.env.ref(
+            "website.group_website_designer", raise_if_not_found=False
+        )
+        if website_designer:
+            user_groups.append(website_designer.id)
         cls.user = cls.env["res.users"].create(
             {
                 "name": "MCP Retriever %s" % token,
                 "login": "mcp_retriever_%s" % token,
-                "groups_id": [(6, 0, [cls.env.ref("base.group_user").id])],
+                "groups_id": [(6, 0, user_groups)],
                 "company_id": cls.company.id,
                 "company_ids": [(6, 0, [cls.company.id])],
             }

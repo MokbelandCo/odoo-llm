@@ -94,11 +94,15 @@ class TestKnowledgeSecurity(TransactionCase):
             }
         )
         store_services = cls.env["llm.store"]._get_available_services()
-        if store_services:
+        pgvector_service = next(
+            (service for service, _label in store_services if service == "pgvector"),
+            None,
+        )
+        if pgvector_service:
             cls.store = cls.env["llm.store"].create(
                 {
                     "name": "Test Knowledge Store",
-                    "service": store_services[0][0],
+                    "service": pgvector_service,
                 }
             )
         else:
@@ -587,14 +591,17 @@ class TestKnowledgeSecurity(TransactionCase):
             }
         )
 
-        category = self.env["mh_knowledgebase.category"].create({"name": "Help Docs"})
+        base_article_vals = {}
+        if "mh_knowledgebase.category" in self.env:
+            category = self.env["mh_knowledgebase.category"].create({"name": "Help Docs"})
+            base_article_vals["category_id"] = category.id
         kb_group = self.env["mh_knowledgebase.group"].create(
             {"name": "VIP Portal Group", "user_ids": [(4, self.portal_user.id)]}
         )
 
         # 1. Public article: published v1 + draft v2
         art_pub = self.env["mh_knowledgebase.article"].create(
-            {"name": "Public Guide", "category_id": category.id, "access_mode": "public"}
+            {**base_article_vals, "name": "Public Guide", "access_mode": "public"}
         )
         v_pub = art_pub.version_ids[:1]
         t_pub = v_pub.translation_ids[:1]
@@ -615,7 +622,7 @@ class TestKnowledgeSecurity(TransactionCase):
 
         # 2. Internal-only published article
         art_int = self.env["mh_knowledgebase.article"].create(
-            {"name": "Internal SOP", "category_id": category.id, "access_mode": "internal"}
+            {**base_article_vals, "name": "Internal SOP", "access_mode": "internal"}
         )
         v_int = art_int.version_ids[:1]
         t_int = v_int.translation_ids[:1]
@@ -625,8 +632,8 @@ class TestKnowledgeSecurity(TransactionCase):
         # 3. Restricted published article assigned to portal_user (not portal_user_b)
         art_res = self.env["mh_knowledgebase.article"].create(
             {
+                **base_article_vals,
                 "name": "VIP Guide",
-                "category_id": category.id,
                 "access_mode": "restricted",
                 "kb_group_ids": [(6, 0, kb_group.ids)],
             }
