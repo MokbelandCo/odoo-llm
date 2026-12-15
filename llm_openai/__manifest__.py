@@ -8,7 +8,7 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.13.0",  # Last updated: mh-1329 media / audio chat
+    "version": "17.0.1.14.0",  # Last updated: mh-1804 HEIC and multimodal tool media
     "depends": ["llm", "llm_tool", "llm_training"],
     "external_dependencies": {
         "python": ["openai"],

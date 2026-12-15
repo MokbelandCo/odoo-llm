@@ -32,7 +32,15 @@ patch(Composer.prototype, {
       direct_audio_chat: false,
       realtime_voice: false,
       batch_stt: false,
+      chat_endpoint: null,
     });
+    this.llmVoiceState = useState({
+      busy: false,
+      sending: false,
+    });
+    this.llmVoiceControl = {
+      resetAfterSend: null,
+    };
 
     const loadCaps = async (threadId) => {
       if (!this.llmStore || !threadId) {
@@ -89,8 +97,12 @@ patch(Composer.prototype, {
 
   async sendMessage() {
     if (this.isLLMThread && this.llmStore) {
-      const content = this.props.composer.textInputContent?.trim();
-      const attachments = this.props.composer.attachments || [];
+      if (this.isStreaming || this.llmVoiceState.busy || this.llmVoiceState.sending) {
+        return;
+      }
+      const rawText = this.props.composer.textInputContent || "";
+      const content = rawText.trim();
+      const attachments = [...(this.props.composer.attachments || [])];
       const attachmentIds = attachments.map((att) => att.id);
 
       if (!content && attachmentIds.length === 0) {
@@ -98,10 +110,30 @@ patch(Composer.prototype, {
       }
 
       const threadId = this.props.composer.thread.id;
-
-      this.clear();
-
-      await this.llmStore.sendLLMMessage(threadId, content, attachmentIds);
+      this.llmVoiceState.sending = true;
+      try {
+        const result = await this.llmStore.sendLLMMessage(threadId, content, attachmentIds);
+        if (!result?.posted) {
+          return;
+        }
+        // Only clear sent draft items after server acknowledgement of the user message.
+        if (this.props.composer?.thread?.id === threadId) {
+          if ((this.props.composer.textInputContent || "") === rawText) {
+            this.props.composer.textInputContent = "";
+          }
+          if (this.props.composer.attachments && attachmentIds.length > 0) {
+            const sentSet = new Set(attachmentIds);
+            for (let i = this.props.composer.attachments.length - 1; i >= 0; i--) {
+              if (sentSet.has(this.props.composer.attachments[i]?.id)) {
+                this.props.composer.attachments.splice(i, 1);
+              }
+            }
+          }
+          this.llmVoiceControl.resetAfterSend?.(attachmentIds);
+        }
+      } finally {
+        this.llmVoiceState.sending = false;
+      }
       return;
     }
 
@@ -118,9 +150,13 @@ patch(Composer.prototype, {
       switch (ev.key) {
         case "Enter":
           // For LLM threads, always send on Enter (no Shift+Enter for newline)
-          if (!ev.shiftKey && !this.isStreaming) {
+          if (!ev.shiftKey && !this.isStreaming && !this.llmVoiceState.busy && !this.llmVoiceState.sending) {
             ev.preventDefault();
             this.sendMessage();
+            return;
+          }
+          if (!ev.shiftKey && (this.llmVoiceState.busy || this.llmVoiceState.sending)) {
+            ev.preventDefault();
             return;
           }
           break;
@@ -171,7 +207,12 @@ patch(Composer.prototype, {
     if (this.isLLMThread) {
       const hasText = Boolean(this.props.composer.textInputContent?.trim());
       const hasAttachments = (this.props.composer.attachments || []).length > 0;
-      return this.isStreaming || (!hasText && !hasAttachments);
+      return (
+        this.isStreaming ||
+        this.llmVoiceState.busy ||
+        this.llmVoiceState.sending ||
+        (!hasText && !hasAttachments)
+      );
     }
     return super.isSendButtonDisabled;
   },

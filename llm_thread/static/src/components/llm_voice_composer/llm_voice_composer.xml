@@ -51,6 +51,16 @@
         <i class="fa fa-trash"/>
       </button>
       <button
+        t-if="state.phase === 'error' and state.canRetry"
+        class="btn btn-link btn-sm o-llm-voice-composer-retry"
+        type="button"
+        t-on-click="retryTranscription"
+        title="Retry transcription"
+        aria-label="Retry transcription"
+      >
+        Retry
+      </button>
+      <button
         t-if="showAnalyze and state.phase === 'preview'"
         class="btn btn-link btn-sm o-llm-voice-composer-analyze"
         type="button"
