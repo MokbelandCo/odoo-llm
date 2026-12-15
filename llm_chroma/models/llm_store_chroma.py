@@ -267,10 +267,12 @@ class LLMStoreChroma(models.Model):
                 self._convert_odoo_filter_to_chroma(filter) if filter else None
             )
 
+            offset = max(0, int(kwargs.get("offset", 0)))
+
             # Query collection
             results = collection.query(
                 query_embeddings=[query_vector],
-                n_results=limit,
+                n_results=offset + limit,
                 where=chroma_filter,
                 include=["metadatas", "distances"],
             )
@@ -302,7 +304,7 @@ class LLMStoreChroma(models.Model):
                     }
                 )
 
-            return formatted_results
+            return formatted_results[offset:]
         except Exception as e:
             _logger.error(f"Error searching vectors: {str(e)}")
             return []
