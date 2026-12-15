@@ -47,7 +47,7 @@ class WebsiteToolMedia(models.Model):
             Dictionary with matching media files
         """
         ws = self._resolve_website(website)
-        domain = ws.website_domain() + [("type", "=", "binary")]
+        domain = list(ws.website_domain()) + [("type", "=", "binary")]
         if name:
             domain.append(("name", "ilike", name))
         if mimetype:
@@ -188,6 +188,7 @@ class WebsiteToolMedia(models.Model):
     def website_get_media_info(
         self,
         attachment_id: int,
+        website: Optional[str] = None,
     ) -> dict:
         """Get detailed information about a media attachment
 
@@ -195,11 +196,13 @@ class WebsiteToolMedia(models.Model):
 
         Args:
             attachment_id: ID of the attachment
+            website: Optional website name or ID to enforce website scope
 
         Returns:
             Dictionary with attachment details
         """
-        att = self._resolve_attachment(attachment_id)
+        ws = self._resolve_website(website) if website is not None else None
+        att = self._resolve_attachment(attachment_id, website=ws)
         return {
             "id": att.id,
             "name": att.name,
@@ -215,6 +218,7 @@ class WebsiteToolMedia(models.Model):
     def website_delete_media(
         self,
         attachment_id: int,
+        website: Optional[str] = None,
     ) -> dict:
         """Delete a media attachment
 
@@ -222,11 +226,15 @@ class WebsiteToolMedia(models.Model):
 
         Args:
             attachment_id: ID of the attachment to delete
+            website: Optional website name or ID to enforce exact ownership
 
         Returns:
             Dictionary with deletion result
         """
-        att = self._resolve_attachment(attachment_id)
+        ws = self._resolve_website(website) if website is not None else None
+        att = self._resolve_attachment(
+            attachment_id, website=ws, require_exact_website=bool(ws)
+        )
         att_name = att.name
         att.unlink()
 
