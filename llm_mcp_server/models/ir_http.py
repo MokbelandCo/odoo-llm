@@ -50,6 +50,8 @@ class IrHttp(models.AbstractModel):
             )
         if not token.user_id or not token.user_id.active:
             cls._mcp_unauthorized("OAuth token user is inactive")
+        if not token._is_access_allowed(config):
+            cls._mcp_unauthorized("OAuth access token is no longer authorized")
         request.update_env(user=token.user_id.id)
         request.session.can_save = False
         return token.user_id.id

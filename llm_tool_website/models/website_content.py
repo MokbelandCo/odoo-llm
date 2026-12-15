@@ -34,14 +34,16 @@ class WebsiteToolContent(models.Model):
             Dictionary with page content and metadata
         """
         ws = self._resolve_website(website)
+        ws_ctx = self._website_context(ws)
         page_rec = self._resolve_page(page, ws)
+        scoped_view = page_rec.view_id.with_context(**ws_ctx)
 
         return {
             "page_id": page_rec.id,
-            "view_id": page_rec.view_id.id,
+            "view_id": scoped_view.id,
             "name": page_rec.name,
             "url": page_rec.url,
-            "content": page_rec.view_id.arch or "",
+            "content": scoped_view.arch or "",
         }
 
     @llm_tool(destructive_hint=True)
@@ -65,13 +67,19 @@ class WebsiteToolContent(models.Model):
             Dictionary with update result
         """
         ws = self._resolve_website(website)
+        ws_ctx = self._website_context(ws)
         page_rec = self._resolve_page(page, ws)
-        page_rec.view_id.arch = content
+        page_rec.view_id.with_context(**ws_ctx).arch = content
+        effective_page = (
+            self._resolve_page(page_rec.url, ws)
+            if not page_rec.website_id
+            else page_rec
+        )
 
         return {
-            "page_id": page_rec.id,
-            "view_id": page_rec.view_id.id,
-            "name": page_rec.name,
-            "url": page_rec.url,
-            "message": f"Content of page '{page_rec.name}' updated",
+            "page_id": effective_page.id,
+            "view_id": effective_page.view_id.id,
+            "name": effective_page.name,
+            "url": effective_page.url,
+            "message": f"Content of page '{effective_page.name}' updated",
         }

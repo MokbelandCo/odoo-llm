@@ -7,3 +7,6 @@ from . import test_menu_tools
 from . import test_seo_tools
 from . import test_redirect_tools
 from . import test_visitor_tools
+from . import test_code_view_tools
+from . import test_code_asset_tools
+from . import test_browser_smoke

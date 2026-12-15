@@ -256,6 +256,15 @@ class MCPJsonRPCDispatcher(JsonRPCDispatcher):
             if not session:
                 raise MCPSessionError("Session not found", http_status=404)
 
+            if session.user_id:
+                current_user = request.env.user
+                if not session.user_id.active or (
+                    current_user
+                    and not current_user._is_public()
+                    and session.user_id != current_user
+                ):
+                    raise MCPSessionError("Session is no longer valid", http_status=404)
+
             # Check if method is allowed in current session state
             if not session.is_method_allowed(method_name):
                 raise MCPSessionError(
