@@ -32,14 +32,16 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "19.0.1.1.1",
+    "version": "19.0.1.5.0",
     "depends": ["base", "mail", "web", "llm", "llm_tool"],
+    "pre_init_hook": "pre_init_hook",
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "external_dependencies": {"python": ["emoji", "markdown2"]},
     "data": [
         "security/llm_thread_security.xml",
         "security/ir.model.access.csv",
+        "data/b2b_portal_assets.xml",
         "views/llm_thread_views.xml",
         "views/menu.xml",
     ],
@@ -64,6 +66,7 @@ Contact: support@apexive.com
             "llm_thread/static/src/components/llm_related_record/llm_record_picker_dialog.js",
             "llm_thread/static/src/components/llm_related_record/llm_record_picker_dialog.xml",
             # Tool Message component for displaying tool results
+            "llm_thread/static/src/utils/tool_grouping.js",
             "llm_thread/static/src/components/llm_tool_message/llm_tool_message.js",
             "llm_thread/static/src/components/llm_tool_message/llm_tool_message.xml",
             "llm_thread/static/src/components/llm_tool_message/llm_tool_message.scss",
@@ -75,23 +78,34 @@ Contact: support@apexive.com
             "llm_thread/static/src/components/llm_chat_hub/llm_chat_hub.scss",
             "llm_thread/static/src/components/llm_chat_systray/llm_chat_systray.js",
             "llm_thread/static/src/components/llm_chat_systray/llm_chat_systray.xml",
+            # Voice dictation composer (record → STT → editable text)
+            "llm_thread/static/src/components/llm_voice_composer/llm_voice_composer.js",
+            "llm_thread/static/src/components/llm_voice_composer/llm_voice_composer.xml",
+            "llm_thread/static/src/components/llm_voice_composer/llm_voice_composer.scss",
             # Patches - Safe extensions of mail components with conditional LLM logic
             "llm_thread/static/src/patches/composer_patch.js",
             "llm_thread/static/src/patches/composer_patch.xml",
+            "llm_thread/static/src/patches/composer_voice_patch.xml",
             "llm_thread/static/src/patches/thread_patch.js",
             "llm_thread/static/src/patches/thread_model_patch.js",
             "llm_thread/static/src/patches/chatter_patch.js",
             "llm_thread/static/src/patches/message_patch.js",
             "llm_thread/static/src/patches/message_patch.xml",
+            # Record links: shared opener + mail store click handling
+            "llm_thread/static/src/record_links/record_link.js",
+            "llm_thread/static/src/patches/store_service_patch.js",
             # Templates - Extensions of existing mail templates
             "llm_thread/static/src/templates/chatter_ai_button.xml",
             "llm_thread/static/src/templates/llm_chat_client_action.xml",
-            # Client Actions - Following Odoo 18.0 patterns
+            # Client Actions - Following Odoo 19.0 patterns
             "llm_thread/static/src/client_actions/llm_chat_client_action.js",
             "llm_thread/static/src/client_actions/open_chatter_action.js",
         ],
         "web.assets_unit_tests": [
-            "llm_thread/static/tests/**/*",
+            "llm_thread/static/tests/*.test.js",
+        ],
+        "web.assets_tests": [
+            "llm_thread/static/tests/tours/**/*",
         ],
     },
     "images": [

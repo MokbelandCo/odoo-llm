@@ -1,6 +1,6 @@
 {
     "name": "LLM Tool",
-    "version": "19.0.1.1.0",
+    "version": "19.0.1.5.0",
     "category": "Technical",
     "summary": "Function calling and tool execution for LLM models to interact with Odoo",
     "description": """

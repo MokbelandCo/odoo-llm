@@ -35,8 +35,8 @@ class ModelLine(models.TransientModel):
     existing_model_id = fields.Many2one("llm.model")
 
     _unique_model_per_wizard = models.Constraint(
-        "UNIQUE(wizard_id, name)",
-        "Each model can only be listed once per import.",
+        'UNIQUE(wizard_id, name)',
+        'Each model can only be listed once per import.',
     )
 
     @api.model

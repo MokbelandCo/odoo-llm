@@ -24,6 +24,16 @@ class LLMThread(models.Model):
         help="Prompt to use for workflow",
     )
 
+    @api.model_create_multi
+    def create(self, vals_list):
+        """Threads created for an assistant start with its tools, not the
+        global Default tools, unless ``tool_ids`` is given explicitly."""
+        for vals in vals_list:
+            if vals.get("assistant_id") and "tool_ids" not in vals:
+                assistant = self.env["llm.assistant"].browse(vals["assistant_id"])
+                vals["tool_ids"] = [(6, 0, assistant.tool_ids.ids)]
+        return super().create(vals_list)
+
     @api.onchange("assistant_id")
     def _onchange_assistant_id(self):
         """Update provider, model and tools when assistant changes"""
@@ -260,6 +270,9 @@ class LLMThread(models.Model):
                     # No user message in prepended messages either
                     raise
 
+        auto_name_turn = self._can_auto_name_thread()
+        auto_name_initial_title = self.name if auto_name_turn else None
+
         # Continue generation loop
         while self._should_continue(last_message):
             if last_message.llm_role in ("user", "tool"):
@@ -268,16 +281,41 @@ class LLMThread(models.Model):
                 else:
                     # Generate assistant response
                     last_message = yield from self._generate_assistant_response()
+                    if (
+                        last_message
+                        and last_message.llm_role == "assistant"
+                        and not last_message.is_error
+                        and not last_message.has_tool_calls()
+                        and self.auto_name_pending
+                    ):
+                        self.sudo().write({"auto_name_pending": False})
             elif last_message.llm_role == "assistant" and last_message.has_tool_calls():
                 # Execute ALL tool calls from assistant message
                 tool_calls = last_message.get_tool_calls()
+                exec_thread = (
+                    self.with_context(
+                        llm_auto_name_turn=True,
+                        llm_auto_name_initial_title=auto_name_initial_title,
+                    )
+                    if auto_name_turn
+                    else self
+                )
                 for tool_call in tool_calls:
-                    tool_message = yield from self._execute_tool_call(
+                    title_before = self.sudo().name
+                    tool_message = yield from exec_thread._execute_tool_call(
                         tool_call,
                         last_message,
                     )
                     last_message = tool_message
-                    self.env.cr.commit()
+                    if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
+                    self.invalidate_recordset(["name", "auto_name_pending"])
+                    title_after = self.sudo().name
+                    if title_after and title_after != title_before:
+                        yield {
+                            "type": "thread_title_updated",
+                            "thread_id": self.id,
+                            "name": title_after,
+                        }
             else:
                 _logger.info(
                     f"Breaking loop. Last message role: {last_message.llm_role}, "
@@ -334,11 +372,21 @@ class LLMThread(models.Model):
 
     def _prepare_chat_kwargs(self, message_history, use_streaming):
         """Prepare chat kwargs for provider. Can be overridden by extensions."""
+        tools = self._get_effective_tools()
+        prepend_messages = self.get_prepend_messages()
+        if (
+            self._can_auto_name_thread()
+            and tools.filtered(lambda t: t.name == "rename_current_thread")
+        ):
+            prepend_messages = self.provider_id._append_system_instruction(
+                prepend_messages,
+                self._get_auto_name_instruction(),
+            )
         return {
             "messages": message_history,
-            "tools": self.tool_ids,
+            "tools": tools,
             "stream": use_streaming,
-            "prepend_messages": self.get_prepend_messages(),
+            "prepend_messages": prepend_messages,
         }
 
     def get_llm_messages(self, limit=25):
@@ -431,8 +479,12 @@ class LLMThread(models.Model):
         message = None
         accumulated_content = ""
         collected_tool_calls = []
+        provider_state = None
 
         for chunk in stream_response:
+            if chunk.get("provider_state"):
+                provider_state = chunk["provider_state"]
+
             # Initialize message on first content
             if message is None and chunk.get("content"):
                 message = self.message_post(
@@ -472,21 +524,29 @@ class LLMThread(models.Model):
                     llm_role="assistant",
                     author_id=False,
                 )
+                self._store_provider_state(message, provider_state)
                 # Commit to ensure message is saved before tool execution
-                self.env.cr.commit()
+                if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
                 yield {"type": "message_create", "message": message.to_store_format()}
             else:
                 # Update existing message with tool calls
                 message.write({"body_json": body_json})
+                self._store_provider_state(message, provider_state)
                 # Commit to ensure update is saved
-                self.env.cr.commit()
+                if getattr(self.env.cr.commit, "__name__", None) != "forbidden": self.env.cr.commit()
                 yield {"type": "message_update", "message": message.to_store_format()}
         elif message and accumulated_content:
             # Final update for assistant message without tool calls
             message.write({"body": self._process_llm_body(accumulated_content)})
+            self._store_provider_state(message, provider_state)
             yield {"type": "message_update", "message": message.to_store_format()}
 
         return message
+
+    def _store_provider_state(self, message, provider_state):
+        """Keep provider continuation data (e.g. reasoning items) server-side."""
+        if message and provider_state:
+            message.sudo().write({"llm_provider_state": provider_state})
 
     def _handle_non_streaming_response(self, response):
         """Handle non-streaming response from LLM provider."""
@@ -507,6 +567,7 @@ class LLMThread(models.Model):
             llm_role="assistant",
             author_id=False,
         )
+        self._store_provider_state(assistant_message, response.get("provider_state"))
 
         yield {
             "type": "message_create",

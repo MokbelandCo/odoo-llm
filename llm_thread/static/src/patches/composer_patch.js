@@ -5,7 +5,8 @@ import { Composer } from "@mail/core/common/composer";
 import { registerComposerAction } from "@mail/core/common/composer_actions";
 import { patch } from "@web/core/utils/patch";
 import { useService } from "@web/core/utils/hooks";
-import { useState } from "@odoo/owl";
+import { onWillStart, onWillUpdateProps, useState } from "@odoo/owl";
+import { LLMVoiceComposer } from "@llm_thread/components/llm_voice_composer/llm_voice_composer";
 
 /**
  * Patch Composer to handle LLM threads
@@ -24,6 +25,48 @@ patch(Composer.prototype, {
       console.warn("LLM store service not available:", error.message);
       this.llmStore = null;
     }
+
+    this.llmMediaCapabilities = useState({
+      image: false,
+      pdf: false,
+      text_file: true,
+      direct_audio_chat: false,
+      realtime_voice: false,
+      batch_stt: false,
+      chat_endpoint: null,
+    });
+    this.llmVoiceState = useState({
+      busy: false,
+      sending: false,
+    });
+    this.llmVoiceControl = {
+      resetAfterSend: null,
+    };
+
+    const loadCaps = async (threadId) => {
+      if (!this.llmStore || !threadId) {
+        return;
+      }
+      try {
+        const caps = await this.llmStore.getThreadMediaCapabilities(threadId);
+        Object.assign(this.llmMediaCapabilities, caps || {});
+      } catch (error) {
+        console.warn("Could not load LLM media capabilities:", error?.message || error);
+      }
+    };
+
+    onWillStart(() => {
+      if (this.isLLMThread) {
+        return loadCaps(this.props.composer?.thread?.id);
+      }
+    });
+    onWillUpdateProps((nextProps) => {
+      const nextId = nextProps.composer?.thread?.id;
+      const nextIsLLM = nextProps.composer?.thread?.model === "llm.thread";
+      if (nextIsLLM && nextId && nextId !== this.props.composer?.thread?.id) {
+        return loadCaps(nextId);
+      }
+    });
   },
 
   /**
@@ -42,8 +85,7 @@ patch(Composer.prototype, {
     if (!this.isLLMThread || !this.llmStore) {
       return false;
     }
-    const threadId = this.props.composer?.thread?.id;
-    return this.llmStore.isStreamingThread(threadId) || false;
+    return this.llmStore.getStreamingStatus() || false;
   },
 
   get showStop() {
@@ -56,8 +98,12 @@ patch(Composer.prototype, {
 
   async sendMessage() {
     if (this.isLLMThread && this.llmStore) {
-      const content = this.props.composer.composerText?.trim();
-      const attachments = this.props.composer.attachments || [];
+      if (this.isStreaming || this.llmVoiceState.busy || this.llmVoiceState.sending) {
+        return;
+      }
+      const rawText = this.props.composer.composerText || "";
+      const content = rawText.trim();
+      const attachments = [...(this.props.composer.attachments || [])];
       const attachmentIds = attachments.map((att) => att.id);
 
       if (!content && attachmentIds.length === 0) {
@@ -65,10 +111,30 @@ patch(Composer.prototype, {
       }
 
       const threadId = this.props.composer.thread.id;
-
-      this.props.composer.clear();
-
-      await this.llmStore.sendLLMMessage(threadId, content, attachmentIds);
+      this.llmVoiceState.sending = true;
+      try {
+        const result = await this.llmStore.sendLLMMessage(threadId, content, attachmentIds);
+        if (!result?.posted) {
+          return;
+        }
+        // Only clear sent draft items after server acknowledgement of the user message.
+        if (this.props.composer?.thread?.id === threadId) {
+          if ((this.props.composer.composerText || "") === rawText) {
+            this.props.composer.composerText = "";
+          }
+          if (this.props.composer.attachments && attachmentIds.length > 0) {
+            const sentSet = new Set(attachmentIds);
+            for (let i = this.props.composer.attachments.length - 1; i >= 0; i--) {
+              if (sentSet.has(this.props.composer.attachments[i]?.id)) {
+                this.props.composer.attachments.splice(i, 1);
+              }
+            }
+          }
+          this.llmVoiceControl.resetAfterSend?.(attachmentIds);
+        }
+      } finally {
+        this.llmVoiceState.sending = false;
+      }
       return;
     }
 
@@ -85,9 +151,13 @@ patch(Composer.prototype, {
       switch (ev.key) {
         case "Enter":
           // For LLM threads, always send on Enter (no Shift+Enter for newline)
-          if (!ev.shiftKey && !this.isStreaming) {
+          if (!ev.shiftKey && !this.isStreaming && !this.llmVoiceState.busy && !this.llmVoiceState.sending) {
             ev.preventDefault();
             this.sendMessage();
+            return;
+          }
+          if (!ev.shiftKey && (this.llmVoiceState.busy || this.llmVoiceState.sending)) {
+            ev.preventDefault();
             return;
           }
           break;
@@ -131,34 +201,36 @@ patch(Composer.prototype, {
   },
 
   /**
-   * Hide composer avatar/sidebar for LLM threads
-   * This removes the empty 42px column on the left
+   * Disable send while streaming (LLM only).
+   * Attachment-only sends are allowed when the model accepts media.
    */
   get showComposerAvatar() {
     if (this.isLLMThread) {
       return false;
     }
-
-    // Use original logic for regular mail
     return super.showComposerAvatar;
   },
 
-  /**
-   * Disable the send button while streaming (LLM only)
-   */
   get isSendButtonDisabled() {
-    if (this.isLLMThread && this.isStreaming) {
-      return true;
+    if (this.isLLMThread) {
+      const hasText = Boolean(this.props.composer.composerText?.trim());
+      const hasAttachments = (this.props.composer.attachments || []).length > 0;
+      return (
+        this.isStreaming ||
+        this.llmVoiceState.busy ||
+        this.llmVoiceState.sending ||
+        (!hasText && !hasAttachments)
+      );
     }
-
-    // Use original disabled logic for regular mail
     return super.isSendButtonDisabled;
   },
 });
 
-// The composer footer buttons are built from the composer action registry, so
-// the stop button has to be registered there on top of the sendButton template
-// override used by the extended composer.
+Composer.components = {
+  ...Composer.components,
+  LLMVoiceComposer,
+};
+
 registerComposerAction("llm-stop-generation", {
   btnClass: "text-danger",
   condition: ({ owner }) => owner.showStop,

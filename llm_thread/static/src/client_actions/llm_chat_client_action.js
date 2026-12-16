@@ -5,6 +5,7 @@ import { Component, onWillStart, useState } from "@odoo/owl";
 import { LLMChatContainer } from "@llm_thread/components/llm_chat_container/llm_chat_container";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
+import { useSetupAction } from "@web/search/action_hook";
 
 /**
  * LLM Chat Client Action - Main entry point for LLM chat functionality
@@ -20,6 +21,16 @@ export class LLMChatClientAction extends Component {
     this.mailStore = useState(useService("mail.store"));
     this.orm = useService("orm");
     this.notification = useService("notification");
+    this.action = useService("action");
+
+    // Do not destroy llm.store on unmount: it owns the streams of the popup
+    // windows too, and a response must keep streaming while this action sits
+    // in the breadcrumbs. The selected thread comes back through props.state.
+    useSetupAction({
+      getLocalState: () => ({
+        llmThreadId: this.llmStore.activeLLMThread?.id || null,
+      }),
+    });
 
     onWillStart(() => {
       return this.initializeLLMChat(this.props);
@@ -33,10 +44,15 @@ export class LLMChatClientAction extends Component {
    */
   async initializeLLMChat(props) {
     try {
-      // Wait for both mailStore and llmStore to be ready
-      // mailStore.isReady ensures threads are loaded via init_messaging
-      // llmStore.isReady ensures providers, models, tools are loaded
       await Promise.all([this.mailStore.isReady, this.llmStore.isReady]);
+
+      const restoredThreadId = props.state?.llmThreadId;
+      if (restoredThreadId) {
+        const restored = await this.llmStore.selectThread(restoredThreadId);
+        if (restored) {
+          return;
+        }
+      }
 
       const activeId = this.getActiveId(props);
 

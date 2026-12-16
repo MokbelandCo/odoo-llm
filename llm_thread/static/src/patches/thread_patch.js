@@ -1,6 +1,10 @@
 /** @odoo-module **/
 
 import { Thread } from "@mail/core/common/thread";
+import {
+  computeThreadToolGrouping,
+  isCompactToolOnlyMessage,
+} from "@llm_thread/utils/tool_grouping";
 import { patch } from "@web/core/utils/patch";
 import { useService } from "@web/core/utils/hooks";
 
@@ -11,13 +15,14 @@ import { useService } from "@web/core/utils/hooks";
 patch(Thread.prototype, {
   setup() {
     super.setup();
-    this._llmStore = null;
+    try {
+      this._llmStore = useService("llm.store");
+    } catch (_error) {
+      this._llmStore = null;
+    }
   },
 
   get llmStore() {
-    if (!this._llmStore && this.isLLMThread) {
-      this._llmStore = useService("llm.store");
-    }
     return this._llmStore;
   },
 
@@ -34,7 +39,7 @@ patch(Thread.prototype, {
   get isStreaming() {
     if (!this.isLLMThread) return false;
     const threadId = this.props.thread?.id;
-    return this.llmStore?.isStreamingThread(threadId) || false;
+    return this.llmStore?.isStreamingThread?.(threadId) || this.llmStore?.getStreamingStatus() || false;
   },
 
   /**
@@ -111,23 +116,56 @@ patch(Thread.prototype, {
   },
 
   /**
+   * Visual-only tool request/result grouping for LLM threads.
+   */
+  get llmToolGrouping() {
+    if (!this.isLLMThread) {
+      return null;
+    }
+    return computeThreadToolGrouping(this.props.thread?.nonEmptyMessages || []);
+  },
+
+  /**
+   * Messages to render in the thread, suppressing paired tool result cards so
+   * each request+result renders as one compact row with no blank placeholder.
+   */
+  get orderedMessages() {
+    if (this.isLLMThread) {
+      return this.visibleMessages;
+    }
+    return super.orderedMessages;
+  },
+
+  get visibleMessages() {
+    const base = this.props.thread?.nonEmptyMessages || [];
+    const ordered = this.props.order === "asc" ? base : [...base].reverse();
+    if (!this.isLLMThread) {
+      return ordered;
+    }
+    const suppressed = this.llmToolGrouping?.suppressedToolMessageIds;
+    if (!suppressed || suppressed.size === 0) {
+      return ordered;
+    }
+    return ordered.filter((msg) => !suppressed.has(msg.id));
+  },
+
+  /**
    * Override isSquashed to prevent squashing messages with different LLM roles
-   * This ensures user, assistant, and tool messages appear in separate bubbles
+   * or squashing compact tool rows with normal messages.
    * @param {Object} msg - Current message
    * @param {Object} prevMsg - Previous message
    * @returns {Boolean} Whether messages should be squashed together
    */
   isSquashed(msg, prevMsg) {
-    // For LLM threads, don't squash messages with different roles
-    if (this.isLLMThread && prevMsg && msg.llm_role && prevMsg.llm_role) {
-      if (msg.llm_role === prevMsg.llm_role) {
-        // Different LLM roles should not be squashed
-        return true;
+    if (this.isLLMThread && prevMsg) {
+      if (isCompactToolOnlyMessage(msg) || isCompactToolOnlyMessage(prevMsg)) {
+        return false;
       }
-      return false;
+      if ((msg.llm_role || prevMsg.llm_role) && msg.llm_role !== prevMsg.llm_role) {
+        return false;
+      }
     }
 
-    // Use original squashing logic for everything else
     return super.isSquashed(msg, prevMsg);
   },
 });

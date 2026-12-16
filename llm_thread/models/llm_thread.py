@@ -1,6 +1,8 @@
+import base64
 import contextlib
 import json
 import logging
+import re
 
 import emoji
 import markdown2
@@ -8,9 +10,41 @@ from markupsafe import Markup
 from psycopg2 import OperationalError
 
 from odoo import _, api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
+
+from odoo.addons.llm.models.llm_media_capabilities import (
+    attachment_media_role,
+    mark_attachment_media_role,
+)
+from odoo.addons.llm.models.llm_transcription import LLMTranscriptionError
+from odoo.addons.llm.models.mail_message import (
+    AUDIO_MIMETYPES,
+    IMAGE_MIMETYPES,
+    PDF_MIMETYPES,
+    SUPPORTED_IMAGE_MIMETYPES,
+    TEXT_MIMETYPES,
+)
+from odoo.tools import html2plaintext
+
+from odoo.addons.llm_tool.decorators import llm_tool
 
 _logger = logging.getLogger(__name__)
+
+CHAT_MODEL_USES = ("chat", "multimodal")
+# Soft ceiling for chat attachments when the model does not advertise a limit.
+DEFAULT_CHAT_ATTACHMENT_MAX_BYTES = 32 * 1024 * 1024
+TITLE_UPDATE_BUS_TYPE = "llm_thread/title_updated"
+AUTO_NAME_TOOL_NAME = "rename_current_thread"
+AUTO_NAME_SYSTEM_INSTRUCTION = (
+    "This is a new, unnamed conversation. On this first turn, call the "
+    "`rename_current_thread` tool once with a concise, meaningful title "
+    "(3 to 6 words) summarizing the user's request, in the same language as "
+    "the user's message. Do not include sensitive patient identifiers (such as "
+    "full names, dates of birth, phone numbers, emails, health card numbers, "
+    "or private personal data) in the title. Still answer the user's request "
+    "normally without mentioning the rename; if renaming fails, continue "
+    "answering normally."
+)
 
 
 class RelatedRecordProxy:
@@ -106,6 +140,13 @@ class LLMThread(models.Model):
         string="Title",
         required=True,
     )
+    auto_name_pending = fields.Boolean(
+        string="Auto-Name Pending",
+        default=False,
+        copy=False,
+        help="True when this thread was created without an explicit user title "
+        "and is eligible for automatic naming on its first substantive prompt.",
+    )
     user_id = fields.Many2one(
         "res.users",
         string="User",
@@ -142,7 +183,11 @@ class LLMThread(models.Model):
     tool_ids = fields.Many2many(
         "llm.tool",
         string="Available Tools",
-        help="Tools that can be used by the LLM in this thread",
+        default=lambda self: self.env["llm.tool"]._get_default_optional_tools(),
+        help="Optional tools selected for this thread. New threads start with "
+        "the active Default tools. Always Include tools that match this "
+        "thread's user are added to every request and do not need to be "
+        "selected here.",
     )
 
     attachment_ids = fields.Many2many(
@@ -160,13 +205,54 @@ class LLMThread(models.Model):
         help="Total number of attachments in this thread",
     )
 
+    @api.model
+    def _resolve_thread_chat_model(self, provider, model=None):
+        """Pick a chat-capable model for a thread.
+
+        Embedding/completion models cannot be used with chat/completions.
+        Prefer a marked default, then multimodal (GPT chat models), then chat.
+        """
+        if model and model.model_use in CHAT_MODEL_USES:
+            return model
+        if not provider:
+            return model
+        models = provider.model_ids.filtered(
+            lambda rec: rec.model_use in CHAT_MODEL_USES
+        )
+        if not models:
+            return model
+        default_model = models.filtered("default")[:1]
+        if default_model:
+            return default_model
+        multimodal = models.filtered(lambda rec: rec.model_use == "multimodal")[:1]
+        if multimodal:
+            return multimodal
+        return models[:1]
+
     @api.model_create_multi
     def create(self, vals_list):
         """Set default title if not provided"""
         needs_unique_name = []
 
         for vals in vals_list:
+            provider = (
+                self.env["llm.provider"].browse(vals["provider_id"])
+                if vals.get("provider_id")
+                else self.env["llm.provider"]
+            )
+            model = (
+                self.env["llm.model"].browse(vals["model_id"])
+                if vals.get("model_id")
+                else self.env["llm.model"]
+            )
+            resolved = self._resolve_thread_chat_model(provider, model)
+            if resolved:
+                vals["provider_id"] = resolved.provider_id.id
+                vals["model_id"] = resolved.id
+
             if not vals.get("name"):
+                if "auto_name_pending" not in vals:
+                    vals["auto_name_pending"] = True
                 # If linked to a record, use its display name
                 if vals.get("model") and vals.get("res_id"):
                     try:
@@ -179,21 +265,137 @@ class LLMThread(models.Model):
                     except Exception:
                         # Model doesn't exist or access error, use technical format
                         vals["name"] = f"AI Chat - {vals['model']}#{vals['res_id']}"
+                    needs_unique_name.append(False)
                 else:
                     # Generic name - will add unique ID after creation
                     vals["name"] = "New Chat"
                     needs_unique_name.append(True)
             else:
+                if "auto_name_pending" not in vals:
+                    vals["auto_name_pending"] = False
                 needs_unique_name.append(False)
 
         records = super().create(vals_list)
 
-        # Update generic thread names to include unique ID
+        # Update generic thread names to include unique ID without clearing auto_name_pending
         for record, needs_update in zip(records, needs_unique_name):
             if needs_update:
-                record.name = f"New Chat #{record.id}"
+                record.with_context(llm_skip_auto_name_clear=True).write(
+                    {"name": f"New Chat #{record.id}"}
+                )
 
         return records
+
+    # ============================================================================
+    # TOOL SELECTION
+    # ============================================================================
+
+    def _get_tool_audience_user(self):
+        """User whose type selects Always Include tools for this thread.
+
+        Automation runs own the thread as their execution user, so that user
+        is used here. Portal conversations override this: they execute as an
+        internal service user, and the visitor is the audience.
+        """
+        self.ensure_one()
+        return self.user_id or self.env.user
+
+    def _get_always_include_tools(self):
+        """Active Always Include tools that apply to this thread's audience user."""
+        self.ensure_one()
+        return self.env["llm.tool"]._get_always_include_tools(
+            self._get_tool_audience_user()
+        )
+
+    def _get_effective_tools(self):
+        """Tools offered to the provider and allowed to run for this thread.
+
+        Active Always Include tools for the audience user, plus the active
+        tools selected in ``tool_ids``. Inactive tools never qualify, whatever
+        ids are stored. The tool search runs as the current user, so llm.tool
+        record rules apply. Resolved on every request, so flag changes reach
+        open threads.
+        """
+        self.ensure_one()
+        selected = self.tool_ids.filtered("active")
+        tools = selected | self._get_always_include_tools()
+        if self._can_auto_name_thread():
+            rename_tool = self._get_rename_thread_tool()
+            if rename_tool:
+                tools = tools | rename_tool
+        return tools
+
+    @api.model
+    def _is_substantive_auto_name_prompt(self, body):
+        """Return True when a user prompt has enough real text to derive a title."""
+        if not body:
+            return False
+        plain = re.sub(r"\s+", " ", html2plaintext(str(body))).strip()
+        return len(re.findall(r"[^\W_]", plain, re.UNICODE)) >= 2
+
+    def _get_rename_thread_tool(self):
+        """Return the active rename_current_thread tool if accessible to the caller."""
+        return self.env["llm.tool"].search(
+            [("name", "=", AUTO_NAME_TOOL_NAME), ("active", "=", True)],
+            limit=1,
+        )
+
+    def _can_auto_name_thread(self):
+        """Return True when this thread is eligible for first-prompt auto-naming.
+
+        Eligibility requires:
+        - The thread is newly created without an explicit user title (auto_name_pending).
+        - The current turn is by an internal user with write access (never external/portal).
+        - The rename_current_thread tool is active and accessible.
+        - Exactly one non-error user message exists, and it is substantive.
+        - No completed non-error assistant final response or prior rename attempt exists.
+        """
+        self.ensure_one()
+        if not self.auto_name_pending:
+            return False
+        if self.env.user.share or self.env.context.get("llm_shared_external_turn"):
+            return False
+        if not self.has_access("write"):
+            return False
+        if not self._get_rename_thread_tool():
+            return False
+
+        messages = self.env["mail.message"].sudo().search(
+            [
+                ("model", "=", self._name),
+                ("res_id", "=", self.id),
+                ("llm_role", "!=", False),
+                ("is_error", "=", False),
+            ],
+            order="id asc",
+        )
+        user_messages = messages.filtered(lambda m: m.llm_role == "user")
+        if not user_messages:
+            return False
+        if not any(
+            self._is_substantive_auto_name_prompt(msg.body) for msg in user_messages
+        ):
+            return False
+
+        for msg in messages:
+            if msg.llm_role == "tool":
+                data = msg.body_json or {}
+                if (
+                    data.get("tool_name") == AUTO_NAME_TOOL_NAME
+                    and data.get("status") not in ("requested", "executing")
+                ):
+                    return False
+            elif msg.llm_role == "assistant":
+                data = msg.body_json or {}
+                has_calls = bool(data.get("tool_calls"))
+                if not has_calls and html2plaintext(msg.body or "").strip():
+                    return False
+        return True
+
+    def _get_auto_name_instruction(self):
+        """System instruction prompting the model to title the thread once."""
+        self.ensure_one()
+        return AUTO_NAME_SYSTEM_INSTRUCTION
 
     @api.depends("message_ids.attachment_ids")
     def _compute_attachment_ids(self):
@@ -356,17 +558,23 @@ class LLMThread(models.Model):
             attachment_ids: Optional list of ir.attachment IDs to attach to user message.
         """
         self.ensure_one()
+        self._ensure_chat_capable_model()
 
         with self._generation_lock():
             last_message = False
             if user_message_body or attachment_ids:
+                validated_ids = self._validate_chat_attachments(attachment_ids or [])
+                if validated_ids:
+                    user_message_body = self._transcribe_incoming_audio_attachments(
+                        validated_ids, user_message_body
+                    )
                 post_kwargs = {
                     "body": user_message_body or "",
                     "llm_role": "user",
                     "author_id": self.env.user.partner_id.id,
                 }
-                if attachment_ids:
-                    post_kwargs["attachment_ids"] = attachment_ids
+                if validated_ids:
+                    post_kwargs["attachment_ids"] = validated_ids
                 last_message = self.message_post(**post_kwargs)
                 yield {
                     "type": "message_create",
@@ -377,14 +585,53 @@ class LLMThread(models.Model):
                 if last_message.attachment_ids:
                     unsupported = self._check_unsupported_attachments(last_message)
                     if unsupported:
-                        # Mark the user message as error (excluded from LLM context)
-                        last_message.write({"is_error": True})
-                        # Show warning and return - don't call LLM
+                        has_valid_attachment = len(unsupported) < len(
+                            last_message.attachment_ids
+                        )
+                        if not has_valid_attachment:
+                            # Mark the user message as error (excluded from LLM context)
+                            last_message.write({"is_error": True})
+                            # Show warning and return - don't call LLM
+                            yield from self._handle_unsupported_attachments(unsupported)
+                            return last_message
+                        # Mixed multipart turn: surface per-file warning to the user
+                        # and continue so valid attachments + explicit per-file status
+                        # reach the model.
                         yield from self._handle_unsupported_attachments(unsupported)
-                        return last_message
+
+            # Always validate the full context (covers mid-thread model switches).
+            context_unsupported = self._check_unsupported_attachments()
+            if context_unsupported:
+                # Filter out issues already surfaced on the current mixed-multipart turn
+                if last_message and last_message.attachment_ids and not last_message.is_error:
+                    current_att_ids = set(last_message.attachment_ids.ids)
+                    context_unsupported = [
+                        item
+                        for item in context_unsupported
+                        if item.get("attachment_id") not in current_att_ids
+                    ]
+                if context_unsupported:
+                    yield from self._handle_unsupported_attachments(context_unsupported)
+                    return last_message
 
             last_message = yield from self.generate_messages(last_message)
             return last_message
+
+    def _ensure_chat_capable_model(self):
+        """Refuse embedding/completion models before calling a chat API."""
+        self.ensure_one()
+        if self.model_id.model_use in CHAT_MODEL_USES:
+            return
+        raise UserError(
+            _(
+                "The selected model '%(model)s' is a %(use)s model and cannot be used for chat. "
+                "Choose a chat or multimodal model (for example gpt-4o or gpt-5)."
+            )
+            % {
+                "model": self.model_id.display_name,
+                "use": self.model_id.model_use,
+            }
+        )
 
     def _get_context_messages(self, limit=25):
         """Get recent LLM messages that will be sent as context.
@@ -438,12 +685,320 @@ class LLMThread(models.Model):
             return []
 
         provider_service = self.provider_id.service
-        is_multimodal = self.model_id.model_use == "multimodal"
+        media_capabilities = self.model_id.get_media_capabilities()
+        is_multimodal = bool(
+            media_capabilities.get("image") or media_capabilities.get("pdf")
+        )
 
         return messages_to_check._get_unsupported_attachments(
             provider_service=provider_service,
             is_multimodal=is_multimodal,
+            media_capabilities=media_capabilities,
         )
+
+    def _validate_chat_attachments(self, attachment_ids):
+        """Validate ownership, access and size before attaching files to a thread.
+
+        The stream URL only carries attachment ids, never file bytes. Reject
+        foreign or inaccessible attachments before ``message_post``.
+        """
+        self.ensure_one()
+        if not attachment_ids:
+            return []
+        ids = []
+        for value in attachment_ids:
+            try:
+                att_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if att_id and att_id not in ids:
+                ids.append(att_id)
+        if not ids:
+            return []
+
+        Attachment = self.env["ir.attachment"]
+        try:
+            attachments = Attachment.browse(ids).exists()
+            # Force an ACL check while we still hold user rights.
+            attachments.check_access("read")
+        except AccessError as err:
+            raise UserError(
+                _("You do not have access to one or more attached files.")
+            ) from err
+
+        if len(attachments) != len(ids):
+            raise UserError(_("One or more attachments could not be found."))
+
+        media = self.model_id.get_media_capabilities()
+        max_by_type = {
+            "image": media.get("max_image_bytes") or DEFAULT_CHAT_ATTACHMENT_MAX_BYTES,
+            "pdf": media.get("max_pdf_bytes") or DEFAULT_CHAT_ATTACHMENT_MAX_BYTES,
+            "text": media.get("max_text_bytes") or DEFAULT_CHAT_ATTACHMENT_MAX_BYTES,
+            "audio": media.get("max_audio_bytes") or DEFAULT_CHAT_ATTACHMENT_MAX_BYTES,
+            "other": DEFAULT_CHAT_ATTACHMENT_MAX_BYTES,
+        }
+
+        for att in attachments:
+            # Ownership / scope: creator, already linked to this thread, or
+            # linked to the message/thread the user can already read.
+            owned = att.create_uid == self.env.user
+            linked_here = att.res_model == self._name and att.res_id == self.id
+            if not owned and not linked_here and not self.env.user.has_group(
+                "base.group_system"
+            ):
+                raise UserError(
+                    _(
+                        "Attachment '%(name)s' does not belong to this chat. "
+                        "Re-upload the file from the composer."
+                    )
+                    % {"name": att.name or att.id}
+                )
+
+            mimetype = (att.mimetype or "").lower().split(";")[0].strip()
+            if mimetype in SUPPORTED_IMAGE_MIMETYPES or mimetype.startswith("image/"):
+                kind = "image"
+            elif mimetype in PDF_MIMETYPES:
+                kind = "pdf"
+            elif mimetype in TEXT_MIMETYPES or mimetype.startswith("text/"):
+                kind = "text"
+            elif mimetype in AUDIO_MIMETYPES or mimetype.startswith("audio/"):
+                kind = "audio"
+            else:
+                kind = "other"
+            size = att.file_size or 0
+            if not size and att.datas:
+                try:
+                    size = len(base64.b64decode(att.datas))
+                except (TypeError, ValueError):
+                    size = 0
+            limit = max_by_type[kind]
+            if size and size > limit:
+                raise UserError(
+                    _(
+                        "Attachment '%(name)s' is too large (%(size)s bytes). "
+                        "Maximum for %(kind)s files is %(limit)s bytes."
+                    )
+                    % {
+                        "name": att.name or att.id,
+                        "size": size,
+                        "kind": kind,
+                        "limit": limit,
+                    }
+                )
+
+            # Bind unlinked uploads to this thread so later turns keep ACL scope.
+            if not att.res_model or not att.res_id:
+                att.write({"res_model": self._name, "res_id": self.id})
+
+        return attachments.ids
+
+    def _transcribe_incoming_audio_attachments(self, attachment_ids, user_message_body):
+        """Transcribe unmarked audio attachments (paperclip or legacy native recordings).
+
+        Audio explicitly marked ``llm_media_role=analyze`` stays on the capability-gated
+        direct-audio path. Audio already marked ``llm_media_role=dictation`` already
+        has its transcript in the composer draft. All other incoming audio files default
+        to configured batch STT so text/vision-only models receive the transcript while
+        preserving the original recording for playback/audit.
+        """
+        self.ensure_one()
+        if not attachment_ids:
+            return user_message_body
+        attachments = self.env["ir.attachment"].browse(attachment_ids).exists()
+        unmarked_audio = attachments.filtered(
+            lambda att: (
+                (att.mimetype or "").lower().split(";")[0].strip() in AUDIO_MIMETYPES
+                or (att.mimetype or "").lower().startswith("audio/")
+            )
+            and attachment_media_role(att) is None
+        )
+        if not unmarked_audio:
+            return user_message_body
+
+        transcripts = []
+        for att in unmarked_audio:
+            result = self.transcribe_voice_note(att.id, keep_recording=True)
+            text = (result.get("text") or "").strip()
+            if not text:
+                raise UserError(
+                    _(
+                        "Speech-to-text returned an empty transcript for '%(name)s'. "
+                        "Please retry or type your message."
+                    )
+                    % {"name": att.name or f"audio-{att.id}"}
+                )
+            stt_model_name = result.get("model") or ""
+            if stt_model_name:
+                desc = att.description or ""
+                if "llm_stt_model=" not in desc:
+                    att.write(
+                        {
+                            "description": f"{desc}\nllm_stt_model={stt_model_name}".strip()
+                        }
+                    )
+            transcripts.append((att.name or f"audio-{att.id}", text))
+
+        body = (user_message_body or "").strip()
+        if len(transcripts) == 1 and not body:
+            return transcripts[0][1]
+
+        parts = [body] if body else []
+        for name, text in transcripts:
+            parts.append(f"[Audio transcript — {name}]: {text}")
+        return "\n\n".join(parts)
+
+    def get_composer_media_capabilities(self):
+        """JSON-safe media capability contract for the active thread model."""
+        self.ensure_one()
+        media = self.model_id.get_media_capabilities()
+        stt = self._get_batch_transcription_model()
+        media["batch_stt"] = bool(stt)
+        media["batch_stt_model_id"] = stt.id if stt else False
+        media["batch_stt_model_name"] = stt.name if stt else False
+        return media
+
+    def _get_batch_transcription_model(self):
+        """Pick a configured batch STT model for chat dictation.
+
+        Prefer a model on the same provider (OpenAI gpt-transcribe family when
+        available), then any active batch transcription model.
+        """
+        self.ensure_one()
+        Model = self.env["llm.model"]
+        domain = [
+            ("active", "=", True),
+            ("model_use", "=", "transcription"),
+            ("supports_batch_transcription", "=", True),
+        ]
+        preferred_names = (
+            "gpt-transcribe",
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "whisper-1",
+        )
+        same_provider = Model.search(
+            domain + [("provider_id", "=", self.provider_id.id)],
+            order="default desc, id asc",
+        )
+        for name in preferred_names:
+            match = same_provider.filtered(lambda m, n=name: (m.name or "").lower() == n)
+            if match:
+                return match[:1]
+        if same_provider:
+            return same_provider[:1]
+        return Model.search(domain, order="default desc, id asc", limit=1)
+
+    def transcribe_voice_note(self, attachment_id, language=None, keep_recording=True):
+        """Transcribe a recorded voice note for chat dictation.
+
+        Returns editable transcript text plus metadata. Does not auto-send.
+        The original recording may be kept as a dictation-source attachment
+        for playback/audit; it is never sent as chat-model audio input.
+        """
+        self.ensure_one()
+        attachment = self.env["ir.attachment"].browse(int(attachment_id)).exists()
+        if not attachment:
+            raise UserError(_("Voice recording not found."))
+        try:
+            attachment.check_access("read")
+        except AccessError as err:
+            raise UserError(_("You do not have access to this recording.")) from err
+
+        stt_model = self._get_batch_transcription_model()
+        if not stt_model:
+            raise UserError(
+                _(
+                    "No speech-to-text model is configured. Ask an administrator to "
+                    "enable a batch transcription model (for example gpt-transcribe)."
+                )
+            )
+
+        if not attachment.datas:
+            raise UserError(_("The recording is empty."))
+        try:
+            audio_bytes = base64.b64decode(attachment.datas)
+        except (TypeError, ValueError) as err:
+            raise UserError(_("The recording could not be read.")) from err
+        if not audio_bytes:
+            raise UserError(_("The recording is empty."))
+
+        filename = attachment.name or "voice-note.webm"
+        content_type = attachment.mimetype or "audio/webm"
+        try:
+            result = stt_model.transcribe(
+                audio_bytes,
+                filename=filename,
+                content_type=content_type,
+                language=language,
+            )
+        except LLMTranscriptionError as err:
+            # Never include audio bytes in the error payload.
+            raise UserError(
+                _("Speech-to-text failed: %(message)s")
+                % {"message": err.message or err.code}
+            ) from err
+
+        transcript = (result.get("text") or "").strip()
+        if keep_recording:
+            attachment.write(
+                {
+                    "description": mark_attachment_media_role(
+                        attachment.description, "dictation"
+                    ),
+                    "res_model": self._name,
+                    "res_id": self.id,
+                }
+            )
+        else:
+            attachment.unlink()
+            attachment = self.env["ir.attachment"]
+
+        return {
+            "text": transcript,
+            "language": result.get("language") or language or False,
+            "model": stt_model.name,
+            "provider_request_id": result.get("provider_request_id") or False,
+            "attachment_id": attachment.id if attachment else False,
+            "duration_ms": result.get("duration_ms") or False,
+        }
+
+    def mark_attachment_analyze_audio(self, attachment_id):
+        """Mark an uploaded audio clip for direct analysis (not dictation).
+
+        Only allowed when the active model/endpoint supports direct audio chat.
+        """
+        self.ensure_one()
+        media = self.model_id.get_media_capabilities()
+        if not media.get("direct_audio_chat"):
+            raise UserError(
+                _(
+                    "The selected model does not support direct audio analysis. "
+                    "Use voice dictation instead."
+                )
+            )
+        if media.get("chat_endpoint") == "responses":
+            raise UserError(
+                _(
+                    "Audio analysis is not available on the Responses endpoint. "
+                    "Choose an audio-capable Chat Completions model, or use dictation."
+                )
+            )
+        attachment = self.env["ir.attachment"].browse(int(attachment_id)).exists()
+        if not attachment:
+            raise UserError(_("Audio attachment not found."))
+        self._validate_chat_attachments([attachment.id])
+        attachment.write(
+            {
+                "description": mark_attachment_media_role(
+                    attachment.description, "analyze"
+                ),
+            }
+        )
+        return {
+            "attachment_id": attachment.id,
+            "media_role": "analyze",
+            "tools_with_direct_audio": bool(media.get("tools_with_direct_audio")),
+        }
 
     def _handle_unsupported_attachments(self, unsupported):
         """Create an info message for unsupported attachments.
@@ -681,11 +1236,10 @@ class LLMThread(models.Model):
                     "model": "llm.model",
                 }
 
-            if thread.tool_ids:
-                thread_data["tool_ids"] = [
-                    {"id": tool.id, "name": tool.name, "model": "llm.tool"}
-                    for tool in thread.tool_ids
-                ]
+            thread_data["tool_ids"] = [
+                {"id": tool.id, "name": tool.name, "model": "llm.tool"}
+                for tool in thread.tool_ids
+            ]
 
             store.add_model_values("mail.thread", thread_data)
 
@@ -697,3 +1251,116 @@ class LLMThread(models.Model):
             "llm.thread/delete",
             {"ids": unlink_ids},
         )
+
+    # ============================================================================
+    # LIVE TITLE UPDATES & ASSISTANT RENAME TOOL (MH-1647)
+    # ============================================================================
+
+    def write(self, vals):
+        old_names = {}
+        if "name" in vals:
+            old_names = {thread.id: thread.name for thread in self.sudo()}
+            if (
+                not self.env.context.get("llm_skip_auto_name_clear")
+                and "auto_name_pending" not in vals
+            ):
+                vals = {**vals, "auto_name_pending": False}
+        res = super().write(vals)
+        if "name" in vals:
+            for thread in self:
+                new_name = thread.sudo().name
+                if new_name and new_name != old_names.get(thread.id):
+                    thread._llm_publish_title_update(new_name)
+        return res
+
+    def _llm_title_update_partners(self):
+        """Return active internal user partners authorized to receive live title updates."""
+        self.ensure_one()
+        owner = self.sudo().user_id
+        if owner and owner.active and not owner.share and owner.partner_id:
+            return owner.partner_id
+        return self.env["res.partner"]
+
+    def _llm_publish_title_update(self, new_name=None):
+        """Notify authorized clients via bus.bus when the persisted title changes.
+
+        Because bus.bus writes inside the current DB transaction and PostgreSQL
+        delivers NOTIFY only on commit, rejected or rolled-back writes never emit
+        a title update.
+        """
+        self.ensure_one()
+        title = new_name if new_name is not None else self.sudo().name
+        if not title:
+            return []
+        partners = self._llm_title_update_partners()
+        if not partners:
+            return []
+        payload = {
+            "thread_id": self.id,
+            "name": title,
+        }
+        bus = self.env["bus.bus"].sudo()
+        for partner in partners:
+            bus._sendone(partner, TITLE_UPDATE_BUS_TYPE, payload)
+        return partners.ids
+
+
+class LLMThreadRenameTool(models.AbstractModel):
+    _name = "llm.thread.rename.tool"
+    _description = "LLM Thread Rename Conversation Tool"
+
+    @llm_tool(
+        name="rename_current_thread",
+        description=(
+            "Rename the current AI conversation thread when the user asks to "
+            "change or set its title. Only renames the active conversation."
+        ),
+        read_only_hint=False,
+        idempotent_hint=True,
+        destructive_hint=False,
+        open_world_hint=False,
+    )
+    def rename_current_thread(self, name: str) -> dict:
+        """Rename the current AI conversation from trusted execution context."""
+        message = self.env.context.get("message")
+        if (
+            not isinstance(message, models.BaseModel)
+            or message._name != "mail.message"
+            or len(message) != 1
+            or not message.exists()
+            or message.model != "llm.thread"
+            or not message.res_id
+        ):
+            raise AccessError(
+                _("rename_current_thread can only run inside an active AI conversation.")
+            )
+        if self.env.user.share or self.env.context.get("llm_shared_external_turn"):
+            raise AccessError(
+                _("External participants cannot rename this conversation.")
+            )
+        cleaned = name.strip() if isinstance(name, str) else ""
+        if not cleaned:
+            raise UserError(_("Conversation title cannot be empty."))
+
+        thread = self.env["llm.thread"].browse(message.res_id).exists()
+        if not thread:
+            raise AccessError(
+                _("Current conversation was not found or is not accessible.")
+            )
+        # Normal ORM write path under the acting user's permissions (no sudo).
+        thread.check_access("write")
+        if self.env.context.get("llm_auto_name_turn"):
+            initial_title = self.env.context.get("llm_auto_name_initial_title")
+            thread.invalidate_recordset(["name", "auto_name_pending"])
+            if (
+                not thread.auto_name_pending
+                and initial_title is not None
+                and thread.name != initial_title
+            ):
+                return {"renamed": False, "name": thread.name}
+        if thread.name == cleaned:
+            if thread.auto_name_pending:
+                thread.write({"auto_name_pending": False})
+            return {"renamed": False, "name": thread.name}
+        thread.write({"name": cleaned})
+        return {"renamed": True, "name": thread.name}

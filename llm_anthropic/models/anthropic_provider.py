@@ -6,6 +6,8 @@ from anthropic import Anthropic
 from odoo import _, api, models
 from odoo.exceptions import UserError
 
+from odoo.addons.llm.models.llm_transcription import LLMTranscriptionError
+
 _logger = logging.getLogger(__name__)
 
 
@@ -110,6 +112,74 @@ class LLMProvider(models.Model):
         if stream:
             return self._anthropic_stream_response(params)
         return self._anthropic_process_response(params)
+
+    def anthropic_transcribe(
+        self,
+        audio,
+        model=None,
+        filename=None,
+        content_type=None,
+        language=None,
+        prompt=None,
+        stream=False,
+        timestamps=True,
+        diarization=False,
+        **kwargs,
+    ):
+        """Anthropic has no native speech-to-text API.
+
+        This adapter reports the capability as unsupported and never sends audio
+        to Claude chat or constructs an Anthropic client.
+        """
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not provide a native speech-to-text API."),
+        )
+
+    def anthropic_transcription_modes(self, model):
+        return {
+            "batch": False,
+            "live": False,
+            "webrtc": False,
+            "websocket": False,
+            "diarization": False,
+        }
+
+    def anthropic_transcribe_live_open(self, model=None, **kwargs):
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not provide a native live transcription API."),
+        )
+
+    def anthropic_transcribe_live_append(self, handle, audio, model=None, **kwargs):
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not provide a native live transcription API."),
+        )
+
+    def anthropic_transcribe_live_commit(self, handle, model=None, **kwargs):
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not provide a native live transcription API."),
+        )
+
+    def anthropic_transcribe_live_events(self, handle, model=None, **kwargs):
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not provide a native live transcription API."),
+        )
+
+    def anthropic_transcribe_live_close(self, handle, model=None, **kwargs):
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not provide a native live transcription API."),
+        )
+
+    def anthropic_transcribe_live_credentials(self, model=None, transport="webrtc", **kwargs):
+        raise LLMTranscriptionError(
+            "unsupported_capability",
+            _("Anthropic does not issue live transcription credentials."),
+        )
 
     def _anthropic_process_response(self, params):
         """Process non-streaming response from Anthropic.
@@ -242,6 +312,23 @@ class LLMProvider(models.Model):
 
         return formatted
 
+    def anthropic_media_capabilities(self, model=None):
+        """Fine-grained media contract for Anthropic Messages.
+
+        Claude accepts image and PDF document blocks. Raw audio is not accepted;
+        the composer must use dictation (batch STT) instead of analyze-audio.
+        """
+        multimodal = bool(model and model.model_use == "multimodal")
+        return {
+            "image": multimodal,
+            "pdf": multimodal,
+            "text_file": True,
+            "direct_audio_chat": False,
+            "realtime_voice": False,
+            "chat_endpoint": None,
+            "tools_with_direct_audio": False,
+        }
+
     def anthropic_format_messages(self, messages, system_prompt=None, model=None):
         """Format mail.message records for Anthropic API.
 
@@ -256,7 +343,10 @@ class LLMProvider(models.Model):
         Returns:
             List of formatted messages for Anthropic
         """
-        is_multimodal = model and model.model_use == "multimodal"
+        media = model.get_media_capabilities() if model else {}
+        is_multimodal = bool(media.get("image") or media.get("pdf"))
+        if model and not is_multimodal:
+            is_multimodal = model.model_use == "multimodal"
         formatted_messages = []
 
         for message in messages:

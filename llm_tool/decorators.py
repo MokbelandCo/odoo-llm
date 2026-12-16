@@ -90,7 +90,12 @@ def llm_tool(
                      will completely skip this tool (no insert, update, or deactivate).
                      XML has full control. Default: False (auto-register)
         schema: Optional manual JSON schema (for methods without type hints)
-        **metadata: Additional metadata (read_only_hint, destructive_hint, etc.)
+        **metadata: Additional metadata (read_only_hint, idempotent_hint,
+                    destructive_hint, open_world_hint, requires_user_consent,
+                    category). ``category`` accepts any valid ``llm.tool.category``
+                    Selection key (e.g. ``'general'``, ``'technical'``, or a
+                    ``selection_add`` extension value); omitted values default to
+                    ``'general'`` on initial registration.
 
     Raises:
         ValueError: If method signature is missing type hints AND no manual schema provided

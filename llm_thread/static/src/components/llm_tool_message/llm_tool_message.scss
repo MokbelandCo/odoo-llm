@@ -1,44 +1,132 @@
-// Styles for LLM Tool Message Component
-.o_llm_tool_result {
-  border: 1px solid var(--border-color);
-  border-radius: 0.375rem;
-  padding: 0.75rem;
-  margin: 0.5rem 0;
-  background-color: var(--bs-gray-50);
+// Compact single-line disclosure styles for LLM tool request + result rows
+.o_llm_tool_rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  width: 100%;
+  min-width: 0;
+}
 
-  .o_llm_tool_result_header {
-    font-weight: 500;
-    border-bottom: 1px solid var(--border-color);
-    padding-bottom: 0.5rem;
-    margin-bottom: 0.5rem;
+.o_llm_tool_result.o_llm_tool_row {
+  border: 0;
+  border-radius: 0.25rem;
+  padding: 0.125rem 0.25rem;
+  margin: 0.0625rem 0;
+  background-color: transparent;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+
+  .o_llm_tool_result_header.o_llm_tool_row_summary {
+    border-bottom: 0;
+    padding-bottom: 0;
+    margin-bottom: 0;
+    min-width: 0;
+    flex-wrap: nowrap;
   }
 
-  .o_llm_tool_result_section {
-    button {
-      cursor: pointer;
-      border: none !important;
-      box-shadow: none !important;
+  .o_llm_tool_row_toggle {
+    color: var(--bs-secondary-color, #6c757d);
+    font-size: 0.78rem;
+    line-height: 1.35;
+    gap: 0.25rem;
+    min-width: 0;
+    max-width: 100%;
+    cursor: pointer;
+    border: none !important;
+    box-shadow: none !important;
 
-      &:hover {
-        color: var(--bs-primary) !important;
-      }
-
-      &:focus {
-        box-shadow: none !important;
-        outline: none !important;
-      }
+    &:hover {
+      color: var(--bs-body-color, #212529);
     }
+
+    &:focus-visible {
+      outline: 2px solid var(--bs-primary, #714b67);
+      outline-offset: 1px;
+      border-radius: 0.2rem;
+    }
+  }
+
+  .o_llm_tool_row_chevron {
+    font-size: 0.75rem;
+    opacity: 0.8;
+    width: 0.75rem;
+  }
+
+  .o_llm_tool_row_name {
+    min-width: 0;
+    font-weight: 500;
+  }
+
+  .o_llm_tool_row_sep {
+    opacity: 0.65;
+  }
+
+  .o_llm_tool_row_status {
+    white-space: nowrap;
+
+    &.o_llm_tool_row_status--error {
+      color: var(--bs-danger, #dc3545);
+    }
+
+    &.o_llm_tool_row_status--pending {
+      color: var(--bs-warning-text-emphasis, #997404);
+      font-weight: 500;
+    }
+
+    &.o_llm_tool_row_status--denied {
+      color: var(--bs-secondary-color, #6c757d);
+    }
+
+    &.o_llm_tool_row_status--running {
+      color: var(--bs-info-text-emphasis, #055160);
+    }
+  }
+
+  .o_llm_tool_row_actions {
+    .btn {
+      font-size: 0.72rem;
+      line-height: 1.2;
+      padding: 0.125rem 0.45rem;
+      white-space: nowrap;
+    }
+  }
+
+  .o_llm_tool_row_details {
+    margin-left: 0.85rem;
+    padding: 0.375rem 0.5rem;
+    border-left: 2px solid var(--border-color, #dee2e6);
+    background-color: var(--bs-gray-50, #f8f9fa);
+    border-radius: 0 0.25rem 0.25rem 0;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .o_llm_tool_row_meta {
+    font-size: 0.74rem;
+
+    code {
+      font-size: 0.72rem;
+      word-break: break-all;
+    }
+  }
+
+  .o_llm_tool_detail_label {
+    font-size: 0.74rem;
   }
 
   .o_llm_tool_result_args,
   .o_llm_tool_result_content {
     pre {
       white-space: pre-wrap;
-      word-break: break-all;
-      max-height: 300px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      max-height: 240px;
       margin-bottom: 0;
-      font-size: 0.875rem;
-      line-height: 1.4;
+      font-size: 0.76rem;
+      line-height: 1.35;
 
       code {
         color: inherit;
@@ -49,11 +137,27 @@
   }
 
   .o_llm_tool_result_args pre {
-    max-height: 150px; // Smaller for args
+    max-height: 140px;
   }
 
-  // Error styling
   .bg-danger-subtle {
     background-color: rgba(var(--bs-danger-rgb), 0.1) !important;
+  }
+}
+
+// Compact tool-only messages have no avatar/header/card chrome
+.o-mail-Message.o-llm-message.o-llm-message-tool-compact {
+  padding-top: 0.0625rem !important;
+  padding-bottom: 0.0625rem !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  background-color: transparent !important;
+
+  .o-mail-Message-core {
+    padding: 0 !important;
+  }
+
+  .o-mail-Message-actions {
+    display: none !important;
   }
 }

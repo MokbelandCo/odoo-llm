@@ -23,6 +23,7 @@
     ],
     "data": [
         "data/llm_tool_data.xml",
+        "data/b2b_portal_assets.xml",
         "views/llm_model_views.xml",
     ],
     "assets": {

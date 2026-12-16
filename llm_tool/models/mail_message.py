@@ -1,7 +1,7 @@
 import json
 import logging
 
-from odoo import models
+from odoo import api, models
 from odoo.exceptions import UserError
 
 _logger = logging.getLogger(__name__)
@@ -11,6 +11,13 @@ class MailMessage(models.Model):
     """Extension of mail.message to handle tool operations."""
 
     _inherit = "mail.message"
+
+    @api.model
+    def _get_thread_tools(self, thread_model):
+        """Tools the thread may call right now, as sent to the provider."""
+        if hasattr(thread_model, "_get_effective_tools"):
+            return thread_model._get_effective_tools()
+        return thread_model.tool_ids.filtered("active")
 
     def get_tool_calls(self):
         """Get tool calls from assistant message body_json."""
@@ -42,7 +49,8 @@ class MailMessage(models.Model):
 
         # Validate tool exists in thread if thread model is provided
         if thread_model and hasattr(thread_model, "tool_ids"):
-            if not thread_model.tool_ids.filtered(lambda t: t.name == tool_name):
+            tools = self._get_thread_tools(thread_model)
+            if not tools.filtered(lambda t: t.name == tool_name):
                 raise UserError(f"Tool '{tool_name}' not found in thread")
 
         # Validate and parse arguments
@@ -142,6 +150,7 @@ class MailMessage(models.Model):
                 # Update tool data with result
                 tool_data["status"] = "completed"
                 tool_data["result"] = result
+                tool_data = self._postprocess_tool_data(tool_data, thread_model)
                 self.write({"body_json": tool_data})
 
                 # Emit tool_succeeded event
@@ -152,7 +161,7 @@ class MailMessage(models.Model):
                         "tool_name": name,
                         "arguments": self._parse_tool_arguments(args) if args else {},
                         "status": "completed",
-                        "result": result,
+                        "result": tool_data.get("result"),
                     },
                 }
 
@@ -177,6 +186,18 @@ class MailMessage(models.Model):
 
         yield {"type": "message_update", "message": self.to_store_format()}
         return self
+
+    def _postprocess_tool_data(self, tool_data, thread_model=None):
+        """Hook to enrich a completed tool message before it is stored.
+
+        Called inside the tool savepoint with ``tool_data["result"]`` set.
+        Chat modules override it to register record references
+        (``llm_tool.record_reference``) found in the result.
+
+        Returns:
+            dict: the tool data to persist in ``body_json``
+        """
+        return tool_data
 
     def _validate_tool_call(self, tool_call):
         """Validate tool call structure.
@@ -245,7 +266,9 @@ class MailMessage(models.Model):
         if not hasattr(thread_model, "tool_ids"):
             raise UserError(f"Thread model {thread_model._name} does not support tools")
 
-        tool = thread_model.tool_ids.filtered(lambda t: t.name == tool_name)[:1]
+        tool = self._get_thread_tools(thread_model).filtered(
+            lambda t: t.name == tool_name
+        )[:1]
         if not tool:
             raise UserError(f"Tool '{tool_name}' not found in thread")
 
@@ -256,8 +279,13 @@ class MailMessage(models.Model):
             else arguments_str
         )
 
-        # Execute with message context
-        return tool.with_context(message=self).execute(arguments)
+        # Same company context a normal RPC sends: the browser switcher list,
+        # main company first. Absent on MCP and other non-browser runs.
+        company_ids = self.env.context.get("allowed_company_ids")
+        tool_context = {"message": self}
+        if company_ids:
+            tool_context["allowed_company_ids"] = list(company_ids)
+        return tool.with_context(**tool_context).execute(arguments)
 
     def create_tool_error_message(self, tool_call, error_msg, thread_model=None):
         """Create an error tool message.

@@ -8,6 +8,28 @@
       "core-footer" !important;
   }
 
+  // Keep the compact/normal stop button strictly circular and vertically centered
+  // beside the microphone and composer toolbar controls (no flex stretching).
+  .o-mail-Composer .o-mail-Composer-send.o-llm-composer-stop.rounded-circle {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    margin: 0 0.375rem 0 0.125rem;
+    align-self: center;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+
+    .fa-stop {
+      font-size: 0.75rem;
+      line-height: 1;
+    }
+  }
+
   .o-llm-sidebar {
     flex-shrink: 0; // Prevent shrinking
     min-width: 48px; // Minimum width when collapsed
@@ -139,16 +161,79 @@
   }
 }
 
-// LLM Message enhancements
-.o-llm-message {
-  // Add any global LLM message styles here
-
-  &.o-llm-message-tool {
-    // Specific styles for tool messages
+// LLM Message enhancements (scoped strictly to LLM chat; standard chatter is unaffected)
+.o-mail-Message.o-llm-message {
+  // Full-width message content beside the avatar without reserving space for hover actions
+  .o-mail-Message-content {
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
   }
 
-  &.o-llm-message-assistant {
-    // Specific styles for assistant messages
+  .o-mail-Message-textContent {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+
+    > .position-relative.d-inline-block {
+      flex: 1 1 auto;
+      max-width: 100%;
+      min-width: 0;
+    }
+  }
+
+  .o-mail-Message-body {
+    max-width: 100%;
+    min-width: 0;
+    overflow-wrap: break-word;
+
+    pre,
+    code {
+      max-width: 100%;
+    }
+  }
+
+  // Float message hover actions as an upper-right overlay (zero horizontal reservation)
+  &:not(.o-llm-message-tool-compact) {
+    .o-mail-Message-actions {
+      position: absolute !important;
+      top: -0.5rem;
+      right: 0.25rem;
+      left: auto !important;
+      margin: 0 !important;
+      z-index: 15;
+      overflow: visible;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+
+      &.o-expanded {
+        z-index: 25;
+        visibility: visible !important;
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      &:not(.invisible) {
+        visibility: visible !important;
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      > .d-flex {
+        border: 1px solid rgba(0, 0, 0, 0.1);
+        overflow: visible;
+      }
+    }
+
+    &:hover .o-mail-Message-actions,
+    &:focus-within .o-mail-Message-actions,
+    .o-mail-Message-actions:focus-within {
+      visibility: visible !important;
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
 }
 

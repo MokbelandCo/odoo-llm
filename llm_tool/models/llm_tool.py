@@ -92,7 +92,33 @@ class LLMTool(models.Model):
     # Default tool flag
     default = fields.Boolean(
         default=False,
-        help="Set to true if this is a default tool to be included in all LLM requests",
+        tracking=True,
+        help="Preselect this tool in new chats and new assistants. Users can "
+        "remove it from a chat or an assistant; later changes to this flag "
+        "do not change chats or assistants that already exist.",
+    )
+
+    always_include = fields.Selection(
+        selection=[
+            ("no", "No"),
+            ("internal", "Internal Users Only"),
+            ("portal", "Portal Users Only"),
+            ("authenticated", "Authenticated Users (Portal + Internal)"),
+            ("always", "Always"),
+        ],
+        string="Always Include",
+        default="no",
+        required=True,
+        tracking=True,
+        help="Add this active tool to chat requests for the chosen audience, "
+        "including chats and assistants that already exist. It is hidden from "
+        "the tool selectors and cannot be removed from a chat. Takes "
+        "precedence over Default. Internal and portal mean an authenticated "
+        "Odoo internal user and an authenticated portal user. Authenticated "
+        "means either of those. Public and unauthenticated users are treated "
+        "as portal users. Automation runs use the user the run executes as. "
+        "A portal or public user only receives portal-safe tools, and that "
+        "restriction overrides Always Include.",
     )
 
     # Auto-update flag for function tools
@@ -118,12 +144,12 @@ class LLMTool(models.Model):
     )
 
     _unique_function_tool = models.Constraint(
-        "UNIQUE(decorator_model, decorator_method)",
-        "A tool for this model and method combination already exists!",
+        'UNIQUE(decorator_model, decorator_method)',
+        'A tool for this model and method combination already exists!',
     )
     _unique_tool_name = models.Constraint(
-        "UNIQUE(name)",
-        "A tool with this name already exists! Tool names must be unique.",
+        'UNIQUE(name)',
+        'A tool with this name already exists! Tool names must be unique.',
     )
 
     @api.model
@@ -141,11 +167,86 @@ class LLMTool(models.Model):
             ("function", "Function"),
         ]
 
+    # ``active`` is in both domains so inactive tools stay out even when the
+    # caller's context carries ``active_test=False``. The search runs as the
+    # current user, so llm.tool record rules apply.
+    @api.model
+    def _get_default_optional_tools(self):
+        """Active Default tools to preselect in new chats and assistants."""
+        return self.search(
+            [
+                ("active", "=", True),
+                ("default", "=", True),
+                ("always_include", "=", "no"),
+            ]
+        )
+
+    # Which Always Include values apply to each kind of user.
+    # Public and unauthenticated users are treated as portal users.
+    _ALWAYS_INCLUDE_FOR_AUDIENCE = {
+        "internal": ("internal", "authenticated", "always"),
+        "portal": ("portal", "authenticated", "always"),
+    }
+    # Values that can be added to a portal or public request.
+    _PORTAL_ALWAYS_INCLUDE = ("portal", "authenticated", "always")
+
+    @api.model
+    def _always_include_audience(self, user):
+        """``internal`` for an authenticated internal user, otherwise ``portal``.
+
+        An authenticated portal user is ``portal``. A public user, a missing
+        user, or any other unauthenticated user is treated as portal too.
+        """
+        user = user.sudo() if user else user
+        if user and user.exists() and not user._is_public() and user.has_group("base.group_user"):
+            return "internal"
+        return "portal"
+
+    @api.model
+    def _get_always_include_tools(self, user=None):
+        """Active Always Include tools that apply to ``user`` (defaults to the current user).
+
+        The search runs as the current user, so llm.tool record rules apply.
+        ``user`` only chooses the audience.
+        """
+        user = user or self.env.user
+        audience = self._always_include_audience(user)
+        values = self._ALWAYS_INCLUDE_FOR_AUDIENCE[audience]
+        return self.search(
+            [("active", "=", True), ("always_include", "in", list(values))]
+        )
+
+    def _auto_init(self):
+        """Convert the original boolean column before the selection column is created.
+
+        ``true`` becomes ``always`` (the old flag meant every request) and
+        ``false`` becomes ``no``. A fresh install has no column yet.
+        """
+        self.env.cr.execute(
+            """
+            SELECT data_type FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'llm_tool'
+              AND column_name = 'always_include'
+            """
+        )
+        row = self.env.cr.fetchone()
+        if row and row[0] == "boolean":
+            self.env.cr.execute(
+                """
+                ALTER TABLE llm_tool
+                    ALTER COLUMN always_include DROP DEFAULT,
+                    ALTER COLUMN always_include TYPE varchar
+                    USING CASE WHEN always_include THEN 'always' ELSE 'no' END
+                """
+            )
+        return super()._auto_init()
+
     def get_pydantic_model_from_signature(self, method):
         """Create a Pydantic model from a method signature"""
         # include_extras keeps Annotated constraints (Field(ge=0), custom domain
         # types). Plain get_type_hints strips them, so runtime validation would
-        # accept values the generated MCP schema rejects. Same as llm_tool 17.0.4.4.0.
+        # accept values the generated MCP schema rejects.
         type_hints = get_type_hints(method, include_extras=True)
         signature = inspect.signature(method)
         fields = {}
@@ -198,12 +299,8 @@ class LLMTool(models.Model):
         # Generate schema from method signature
         method_func = self._get_implementation_method()
 
-        # Use MCP SDK's func_metadata to generate proper schema. The MCP SDK
-        # renamed FastMCP to MCPServer in 2.0, moving this helper along with it.
-        try:
-            from mcp.server.mcpserver.utilities.func_metadata import func_metadata
-        except ImportError:
-            from mcp.server.fastmcp.utilities.func_metadata import func_metadata
+        # Use MCP SDK's func_metadata to generate proper schema
+        from mcp.server.fastmcp.utilities.func_metadata import func_metadata
 
         func_meta = func_metadata(method_func)
 
@@ -254,6 +351,33 @@ class LLMTool(models.Model):
     _tool_registry = {}  # {(model_name, method_name): values_dict}
     _xml_managed_keys = set()  # {(model_name, method_name)} for xml-managed tools
 
+    # Columns explicitly populated by _sync_tools_to_db() raw SQL INSERT.
+    # Keep in sync with ORM field defaults on llm.tool (see maintenance note below).
+    _SYNC_SQL_INSERT_COLUMNS = (
+        "name",
+        "implementation",
+        "decorator_model",
+        "decorator_method",
+        "description",
+        "active",
+        "auto_update",
+        "read_only_hint",
+        "idempotent_hint",
+        "destructive_hint",
+        "open_world_hint",
+        "requires_user_consent",
+        "input_schema",
+        "always_include",
+        "default",
+        "category",
+        "create_date",
+        "write_date",
+        "create_uid",
+        "write_uid",
+    )
+    # Documented llm.tool fields with ORM defaults intentionally omitted from raw SQL INSERT.
+    _SYNC_SQL_OMITTED_DEFAULTS = {}
+
     @staticmethod
     def _extract_tool_values(model_name, method_name, method):
         """Build values dict from decorator metadata. No DB access."""
@@ -272,12 +396,45 @@ class LLMTool(models.Model):
             "idempotent_hint",
             "destructive_hint",
             "open_world_hint",
+            "requires_user_consent",
         ):
             if hint in metadata:
                 values[hint] = metadata[hint]
+        if metadata.get("category"):
+            values["category"] = metadata["category"]
         if hasattr(method, "_llm_tool_schema"):
             values["input_schema"] = json.dumps(method._llm_tool_schema, indent=2)
         return values
+
+    def _get_valid_tool_categories(self):
+        """Return valid Selection keys for ``category`` (including selection_add extensions)."""
+        field = self._fields["category"]
+        return set(field.get_values(self.env))
+
+    def _get_default_tool_category(self):
+        """Return the ORM default value for ``category`` (falls back to 'general')."""
+        field = self._fields["category"]
+        default = field.default
+        if callable(default):
+            default = default(self)
+        return default or "general"
+
+    def _resolve_sync_category(self, declared_category, valid_categories, default_category):
+        """Resolve a valid category for INSERT or NULL-category reconciliation.
+
+        Honors declared valid categories (including 'technical' and third-party
+        ``selection_add`` values); falls back to the ORM default ('general')
+        when omitted or invalid.
+        """
+        if declared_category:
+            if declared_category in valid_categories:
+                return declared_category
+            _logger.warning(
+                "Invalid @llm_tool category %r; falling back to default %r",
+                declared_category,
+                default_category,
+            )
+        return default_category
 
     # ------------------------------------------------------------------
     # Registration: _register_hook (scan) → _sync_tools_to_db (raw SQL)
@@ -320,8 +477,17 @@ class LLMTool(models.Model):
 
     @staticmethod
     def _raw_values_changed(db_row, values):
-        """Compare in-memory values dict with a raw DB row dict."""
-        _skip = {"implementation", "decorator_model", "decorator_method"}
+        """Compare in-memory values dict with a raw DB row dict.
+
+        Category policy:
+        - If the DB row has a missing (NULL/empty) category, report changed so
+          controlled reconciliation repairs it to decorator metadata / default.
+        - If the DB row already has a non-empty category, preserve it on update
+          (do not overwrite manual admin reclassifications or extension categories).
+        """
+        if "category" in db_row and not db_row.get("category"):
+            return True
+        _skip = {"implementation", "decorator_model", "decorator_method", "category"}
         for key, new_val in values.items():
             if key in _skip:
                 continue
@@ -333,6 +499,26 @@ class LLMTool(models.Model):
                 return True
         return False
 
+    # ==================================================================
+    # MAINTENANCE WARNING — RAW SQL BYPASSES ODOO ORM DEFAULTS
+    # ==================================================================
+    # _sync_tools_to_db() intentionally uses raw SQL with an advisory lock
+    # to avoid SerializationFailure during concurrent worker startup.
+    # Because raw SQL bypasses ORM create()/default_get():
+    #   1. Whenever you add or change ANY field or ORM default on llm.tool,
+    #      you MUST review SELECT, INSERT, UPDATE, _raw_values_changed(),
+    #      _SYNC_SQL_INSERT_COLUMNS, and _SYNC_SQL_OMITTED_DEFAULTS here.
+    #   2. Never silently leave security-relevant defaults NULL (e.g.
+    #      category='general', always_include='no', default=false,
+    #      requires_user_consent=false).
+    #   3. Never auto-enable portal exposure (e.g. portal_ai_safe must stay
+    #      falsy unless explicitly configured by an authorized mechanism).
+    #   4. Preserve manual overrides: never update rows with auto_update=false,
+    #      and never overwrite an existing non-empty category on UPDATE.
+    #   5. Add/update regression tests in tests/test_llm_tool_sync_category.py.
+    # See also: .cursor/rules/llm-tool-raw-sql-sync.mdc
+    # ==================================================================
+
     @api.model
     def _sync_tools_to_db(self):
         """Sync _tool_registry → DB via raw SQL.
@@ -341,6 +527,17 @@ class LLMTool(models.Model):
         performs the write.  Raw SQL bypasses the ORM cache, which avoids
         the SerializationFailure that occurs when load_modules calls
         flush_all() with dirty ORM state from concurrent workers.
+
+        Category reconciliation policy:
+        - INSERT: uses declared valid decorator ``category`` (including
+          ``technical`` and third-party ``selection_add`` values), falling back
+          to the ORM default (``general``).
+        - UPDATE (only when ``auto_update`` is true): preserves any existing
+          non-empty ``category`` so manual reclassifications are never clobbered
+          on restart; repairs NULL/empty ``category`` on registry-managed rows
+          using decorator metadata or the ORM default.
+        - Records with ``auto_update=false``, XML-managed tools, and
+          non-function tools are never reclassified.
 
         Called automatically from _register_hook on every startup, and
         can also be triggered manually via the "Sync Tools" button.
@@ -359,11 +556,15 @@ class LLMTool(models.Model):
         if not self._tool_registry:
             return {"created": 0, "updated": 0, "deactivated": 0}
 
+        valid_categories = self._get_valid_tool_categories()
+        default_category = self._get_default_tool_category()
+
         # Read existing function tools via raw SQL (bypasses ORM cache)
         cr.execute(
             "SELECT id, name, decorator_model, decorator_method, description,"
             "       active, auto_update, read_only_hint, idempotent_hint,"
-            "       destructive_hint, open_world_hint, input_schema"
+            "       destructive_hint, open_world_hint, requires_user_consent,"
+            "       input_schema, category"
             "  FROM llm_tool"
             " WHERE implementation = 'function'"
         )
@@ -379,12 +580,16 @@ class LLMTool(models.Model):
             db_row = existing_by_key.pop(key, None)
             if db_row:
                 if db_row["auto_update"] and self._raw_values_changed(db_row, values):
+                    category = db_row["category"] or self._resolve_sync_category(
+                        values.get("category"), valid_categories, default_category
+                    )
                     cr.execute(
                         "UPDATE llm_tool"
                         "   SET name = %s, description = %s, active = %s,"
                         "       read_only_hint = %s, idempotent_hint = %s,"
                         "       destructive_hint = %s, open_world_hint = %s,"
-                        "       input_schema = %s,"
+                        "       requires_user_consent = %s,"
+                        "       input_schema = %s, category = %s,"
                         "       write_date = %s, write_uid = %s"
                         " WHERE id = %s",
                         [
@@ -395,7 +600,12 @@ class LLMTool(models.Model):
                             values.get("idempotent_hint", db_row["idempotent_hint"]),
                             values.get("destructive_hint", db_row["destructive_hint"]),
                             values.get("open_world_hint", db_row["open_world_hint"]),
+                            values.get(
+                                "requires_user_consent",
+                                bool(db_row["requires_user_consent"]),
+                            ),
                             values.get("input_schema", db_row["input_schema"]),
+                            category,
                             now,
                             uid,
                             db_row["id"],
@@ -403,16 +613,20 @@ class LLMTool(models.Model):
                     )
                     updated += 1
             else:
+                category = self._resolve_sync_category(
+                    values.get("category"), valid_categories, default_category
+                )
                 cr.execute(
                     "INSERT INTO llm_tool"
                     "  (name, implementation, decorator_model, decorator_method,"
                     "   description, active, auto_update,"
                     "   read_only_hint, idempotent_hint,"
                     "   destructive_hint, open_world_hint,"
-                    "   input_schema,"
+                    "   requires_user_consent,"
+                    "   input_schema, always_include, \"default\", category,"
                     "   create_date, write_date, create_uid, write_uid)"
                     " VALUES (%s, 'function', %s, %s, %s, %s, true,"
-                    "         %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    "         %s, %s, %s, %s, %s, %s, 'no', false, %s, %s, %s, %s, %s)",
                     [
                         values["name"],
                         values["decorator_model"],
@@ -423,7 +637,9 @@ class LLMTool(models.Model):
                         values.get("idempotent_hint", False),
                         values.get("destructive_hint", True),
                         values.get("open_world_hint", True),
+                        values.get("requires_user_consent", False),
                         values.get("input_schema"),
+                        category,
                         now,
                         now,
                         uid,
@@ -552,10 +768,8 @@ class LLMTool(models.Model):
             annotations=tool_annotations,
         )
 
-        # Return plain dict following 'Models Return Plain Data' pattern.
-        # by_alias keeps the camelCase keys the MCP wire format expects; MCP SDK
-        # 2.0 renamed the model fields to snake_case and kept them as aliases.
-        return mcp_tool.model_dump(exclude_none=True, by_alias=True)
+        # Return plain dict following 'Models Return Plain Data' pattern
+        return mcp_tool.model_dump(exclude_none=True)
 
     @api.onchange("implementation")
     def _onchange_implementation(self):

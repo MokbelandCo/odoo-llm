@@ -14,7 +14,7 @@ _logger = logging.getLogger(__name__)
 # Prefer a current MCP protocol version so modern stdio servers negotiate.
 # 16.0 sent "0.1.0", which current MCP SDKs reject.
 MCP_CLIENT_PROTOCOL_VERSION = "2025-03-26"
-MCP_CLIENT_INFO = {"name": "odoo-llm-mcp", "version": "19.0.1.0.0"}
+MCP_CLIENT_INFO = {"name": "odoo-llm-mcp", "version": "17.0.1.0.0"}
 
 
 class MCPBusManager:
