@@ -77,12 +77,10 @@ registry.category("web_tour.tours").add("llm_thread_chat_media_tour", {
     {
       content: "Voice record control is visible on the LLM composer",
       trigger: MIC,
-      isCheck: true,
     },
     {
       content: "Emoji button remains available alongside voice",
-      trigger: `${COMPOSER} button[aria-label="Emojis"]`,
-      isCheck: true,
+      trigger: `${COMPOSER} button[aria-label="Add Emojis"], ${COMPOSER} button[title="Add Emojis"]`,
     },
     {
       content: "Type a message with an emoji and send with Enter (compact composer)",
@@ -109,15 +107,16 @@ registry.category("web_tour.tours").add("llm_thread_chat_media_tour", {
     {
       content: "User message appears in the thread",
       trigger: `${CHAT} .o-mail-Message:contains("Hello from media tour")`,
-      isCheck: true,
     },
     {
       content: "Start a mocked recording",
       trigger: MIC,
+      run: "click",
     },
     {
       content: "Stop the mocked recording",
       trigger: `${COMPOSER} .o-llm-voice-composer-stop`,
+      run: "click",
     },
     {
       content: "After stop, preview/progress/error UI is shown (never auto-submits)",
@@ -162,7 +161,6 @@ registry.category("web_tour.tours").add("llm_thread_chat_media_popup_tour", {
     {
       content: "Popup composer shows the voice control",
       trigger: `.o-llm-ChatHub .o-llm-voice-composer-record, .o-llm-ChatWindow .o-llm-voice-composer-record`,
-      isCheck: true,
     },
   ],
 });
