@@ -330,3 +330,128 @@ class TestChunkingBounds(TransactionCase):
             result = self.collection.embed_resources(specific_resource_ids=[res.id])
         self.assertTrue(result and result.get("success"))
         self.assertEqual(res.state, "ready")
+
+    def test_provider_defensive_check_rejects_empty_and_overlimit_before_api_call(self):
+        """Defensive pre-call validation rejects empty/oversized inputs before hitting provider API."""
+        from odoo.addons.llm.utils.embedding_limits import LLMEmbeddingError
+
+        api_called = []
+
+        def _never_called(self, texts, model=None):
+            api_called.append(texts)
+            return [[0.1] * 8 for _ in texts]
+
+        with patch.object(
+            type(self.env["llm.provider"]),
+            "openai_embedding",
+            _never_called,
+        ):
+            with self.assertRaises(LLMEmbeddingError) as ctx_empty:
+                self.embedding_model.embedding(["   \n\t "])
+            self.assertEqual(ctx_empty.exception.error_class, "invalid_input")
+            self.assertFalse(ctx_empty.exception.retryable)
+
+            over_limit = "x1y2z3w4 " * 3500
+            self.assertGreater(
+                _count_cl100k_tokens(over_limit), OPENAI_EMBEDDING_TOKEN_LIMIT
+            )
+            with self.assertRaises(LLMEmbeddingError) as ctx_long:
+                self.embedding_model.embedding([over_limit])
+            self.assertEqual(ctx_long.exception.error_class, "input_too_long")
+            self.assertFalse(ctx_long.exception.retryable)
+
+        self.assertEqual(len(api_called), 0, "Provider API must not be invoked on invalid input")
+
+    def test_contentless_resource_records_explicit_empty_content_outcome(self):
+        """Genuinely contentless resources record empty_content outcome (distinct from error)."""
+        res = self._create_parsed_resource(
+            "Explicit Empty Outcome Test",
+            "   \n\t\u200b  ",
+        )
+        res.chunk()
+        self.assertEqual(res.state, "parsed")
+        self.assertEqual(res.indexing_outcome, "empty_content")
+        self.assertTrue(res.indexing_outcome_reason)
+        self.assertEqual(len(res.chunk_ids), 0)
+
+        # Updating with real content recovers cleanly to ready + ok
+        res.write({"content": "Valid clinical guideline text for indexing."})
+        res.chunk()
+        self.assertEqual(res.state, "chunked")
+        recorded = []
+        with patch.object(
+            type(self.env["llm.provider"]),
+            "openai_embedding",
+            _make_strict_openai_embedding_stub(recorded),
+        ):
+            result = self.collection.embed_resources(specific_resource_ids=[res.id])
+        self.assertTrue(result and result.get("success"))
+        self.assertEqual(res.state, "ready")
+        self.assertEqual(res.indexing_outcome, "ok")
+
+    def test_end_to_end_indexing_and_semantic_retrieval_smoke(self):
+        """End-to-end process_resource() + PGVector retrieval finds start and end of oversized doc."""
+        def _marker_embed(self, texts, model=None):
+            batch = [texts] if isinstance(texts, str) else list(texts)
+            vecs = []
+            for item in batch:
+                low = item.lower()
+                if "smoke_head_marker" in low:
+                    v = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                elif "smoke_tail_marker" in low:
+                    v = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                else:
+                    v = _deterministic_vector(item, dim=8)
+                vecs.append(v)
+            return vecs
+
+        smoke_col = self.env["llm.knowledge.collection"].create(
+            {
+                "name": "MH-1866 E2E Smoke Collection",
+                "store_id": self.store.id,
+                "embedding_model_id": self.embedding_model.id,
+                "default_chunk_size": 250,
+                "default_chunk_overlap": 25,
+            }
+        )
+        partner = self.env["res.partner"].create({"name": "E2E Smoke Partner"})
+        long_doc = (
+            "SMOKE_HEAD_MARKER policy introduction\n"
+            + "\n".join(f"Section line {i}: clinical inventory specification item {i}" for i in range(1, 500))
+            + "\nSMOKE_TAIL_MARKER policy conclusion"
+        )
+        res = self.env["llm.resource"].create(
+            {
+                "name": "E2E Smoke Resource",
+                "model_id": self.partner_model_id,
+                "res_id": partner.id,
+                "state": "parsed",
+                "content": long_doc,
+                "collection_ids": [(6, 0, [smoke_col.id])],
+            }
+        )
+        with patch.object(
+            type(self.env["llm.provider"]),
+            "openai_embedding",
+            _marker_embed,
+        ):
+            res.process_resource()
+            head_chunks = self.env["llm.knowledge.chunk"].search(
+                [("embedding", "=", "SMOKE_HEAD_MARKER")],
+                collection_id=smoke_col.id,
+                query_min_similarity=0.8,
+                limit=5,
+            )
+            tail_chunks = self.env["llm.knowledge.chunk"].search(
+                [("embedding", "=", "SMOKE_TAIL_MARKER")],
+                collection_id=smoke_col.id,
+                query_min_similarity=0.8,
+                limit=5,
+            )
+
+        self.assertEqual(res.state, "ready")
+        self.assertEqual(res.indexing_outcome, "ok")
+        self.assertEqual(smoke_col.chunk_count, len(res.chunk_ids))
+        self.assertEqual(smoke_col.vector_count, len(res.chunk_ids))
+        self.assertIn(res.id, head_chunks.mapped("resource_id").ids)
+        self.assertIn(res.id, tail_chunks.mapped("resource_id").ids)
