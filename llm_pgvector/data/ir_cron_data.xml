@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo noupdate="1">
+    <!-- Explicit bounded RAG PGVector repair cron (distinct from AI Lookup's
+         unrelated "AI: Compute All Model Embeddings" cron). Kept inactive by
+         default so operators activate it intentionally during rollout/repair. -->
+    <record id="ir_cron_llm_pgvector_repair_embeddings" model="ir.cron">
+        <field name="name">LLM Knowledge (PGVector): Repair missing/NULL RAG embeddings (bounded)</field>
+        <field name="model_id" ref="llm_knowledge.model_llm_knowledge_collection"/>
+        <field name="state">code</field>
+        <field name="code">model.pgvector_repair_embeddings(batch_size=50, max_chunks=250)</field>
+        <field name="interval_number">5</field>
+        <field name="interval_type">minutes</field>
+        <field name="active">False</field>
+    </record>
+</odoo>
