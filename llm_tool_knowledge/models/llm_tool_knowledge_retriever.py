@@ -120,7 +120,7 @@ class LLMToolKnowledgeRetriever(models.Model):
                 "chunk_sequence": chunk.sequence,
                 "collection_id": collection.id,
                 "collection_name": collection.name,
-                "collection_key": collection.sudo().collection_key or False,
+                "collection_key": getattr(collection.sudo(), "managed_key", False) or False,
                 "source_model": source_model or False,
                 "source_res_id": source_res_id or False,
                 "similarity": round(item["score"], 4),
