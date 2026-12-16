@@ -1,3 +1,4 @@
+import ast
 import json
 import secrets
 from datetime import timedelta
@@ -499,5 +500,327 @@ class TestMCPWebsiteScope(HttpCase):
         self.assertIn("Portal KB Site B", injected_result.content[0].text)
 
         # Cleanup test records committed during HTTP test.
+        self.mcp_config.sudo().write({"website_id": False})
+        self.env.flush_all()
+
+    def test_03_portal_mcp_pgvector_semantic_retrieval_and_direct_article(self):
+        """End-to-end authenticated HTTP MCP + real PGVector semantic retrieval (MH-1857)."""
+        if (
+            "mh_knowledgebase.article" not in self.env
+            or "llm.knowledge.collection" not in self.env
+            or "llm.knowledge.chunk.embedding" not in self.env
+        ):
+            self.skipTest(
+                "mh_knowledgebase, llm_knowledge_security, and llm_pgvector required"
+            )
+
+        retriever_tool = self.env["llm.tool"].sudo().search(
+            [("implementation", "=", "knowledge_retriever"), ("active", "=", True)],
+            limit=1,
+        )
+        if not retriever_tool:
+            retriever_tool = self.env["llm.tool"].sudo().create(
+                {
+                    "name": "knowledge_retriever",
+                    "implementation": "knowledge_retriever",
+                    "description": "Retrieve relevant knowledge chunks via semantic search",
+                    "active": True,
+                }
+            )
+
+        kb_group = self.env["mh_knowledgebase.group"].sudo().create(
+            {
+                "name": "Portal PGVector Docs",
+                "user_ids": [(6, 0, [self.portal_user.id])],
+            }
+        )
+        other_kb_group = self.env["mh_knowledgebase.group"].sudo().create(
+            {"name": "Restricted Other PGVector Docs"}
+        )
+
+        Article = self.env["mh_knowledgebase.article"].sudo()
+
+        def make_article(name, body_text, access_mode="restricted", publish=True, **extra):
+            art = Article.create({"name": name, "access_mode": access_mode, **extra})
+            ver = art.version_ids[:1]
+            ver.translation_ids[:1].write({"title": name, "body": f"<p>{body_text}</p>"})
+            if publish:
+                ver.action_publish()
+            return art, ver.translation_ids[:1]
+
+        art_navis, tr_navis = make_article(
+            "NAVIS-EX Synthetic Integration: Merge Duplicate Demo Records and Transfer Historical Scans",
+            "Step-by-step synthetic guide to merge duplicate demo records and transfer historical scans in NAVIS-EX.",
+            kb_group_ids=[(6, 0, [kb_group.id])],
+            website_ids=[(6, 0, [self.site_a.id])],
+        )
+        art_site_b, tr_site_b = make_article(
+            "NAVIS-EX Site B Only Synthetic Guide",
+            "Site B synthetic guide for merging duplicate demo records and historical scans.",
+            kb_group_ids=[(6, 0, [kb_group.id])],
+            website_ids=[(6, 0, [self.site_b.id])],
+        )
+        art_internal, tr_internal = make_article(
+            "NAVIS-EX Internal Secret Runbook",
+            "Internal confidential notes about merging duplicate demo records and historical scans.",
+            access_mode="internal",
+        )
+        art_draft, tr_draft = make_article(
+            "NAVIS-EX Draft Unpublished Guide",
+            "Unpublished draft about merging duplicate demo records and historical scans.",
+            publish=False,
+            kb_group_ids=[(6, 0, [kb_group.id])],
+        )
+        art_other_grp, tr_other_grp = make_article(
+            "NAVIS-EX Other Group Guide",
+            "Other group restricted notes about merging duplicate demo records and historical scans.",
+            kb_group_ids=[(6, 0, [other_kb_group.id])],
+        )
+
+        Provider = self.env["llm.provider"].sudo()
+        services = Provider._get_available_services()
+        if services:
+            provider = Provider.create({"name": "PGV MCP Provider", "service": services[0][0]})
+        else:
+            with patch.object(
+                type(Provider), "_get_available_services", return_value=[("dummy", "Dummy")]
+            ):
+                provider = Provider.create({"name": "PGV MCP Provider", "service": "dummy"})
+
+        emb_model = self.env["llm.model"].sudo().create(
+            {
+                "name": "pgv-mcp-embed-8d",
+                "provider_id": provider.id,
+                "model_use": "embedding",
+            }
+        )
+        store = self.env["llm.store"].sudo().create(
+            {
+                "name": "PGV MCP Store",
+                "service": "pgvector",
+                "pgvector_index_method": "ivfflat",
+            }
+        )
+        collection = self.env["llm.knowledge.collection"].sudo().create(
+            {
+                "name": "MH Knowledge Base (PGVector Test)",
+                "store_id": store.id,
+                "embedding_model_id": emb_model.id,
+                "company_id": self.company_a.id,
+            }
+        )
+
+        tr_model_id = self.env["ir.model"].sudo()._get_id(
+            "mh_knowledgebase.article.translation"
+        )
+        Resource = self.env["llm.resource"].sudo()
+        Chunk = self.env["llm.knowledge.chunk"].sudo()
+
+        resources = Resource.browse()
+        for tr_rec in (tr_navis, tr_site_b, tr_internal, tr_draft, tr_other_grp):
+            res = Resource.create(
+                {
+                    "name": tr_rec.title,
+                    "model_id": tr_model_id,
+                    "res_id": tr_rec.id,
+                    "state": "chunked",
+                    "collection_ids": [(6, 0, [collection.id])],
+                }
+            )
+            Chunk.create(
+                {
+                    "resource_id": res.id,
+                    "sequence": 1,
+                    "content": f"{tr_rec.title}\n{tr_rec.body}",
+                }
+            )
+            resources |= res
+
+        # Deterministic 8D semantic vector stub (all NAVIS-EX texts map near the query vector)
+        navis_vec = [0.9, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+
+        def _fake_embed(model_self, texts):
+            if isinstance(texts, str):
+                return [navis_vec]
+            return [navis_vec for _ in texts]
+
+        with patch.object(type(emb_model), "embedding", _fake_embed):
+            embed_result = collection.embed_resources()
+            self.assertTrue(embed_result["success"])
+            self.assertEqual(embed_result["processed_resources"], 5)
+            self.assertEqual(collection.vector_count, 5)
+            self.assertTrue(all(r.state == "ready" for r in resources))
+
+            # Verify real PostgreSQL NOT NULL embeddings exist
+            self.env.cr.execute(
+                """
+                SELECT COUNT(*)
+                FROM llm_knowledge_chunk_embedding
+                WHERE embedding_model_id = %s AND embedding IS NOT NULL
+                """,
+                (emb_model.id,),
+            )
+            self.assertEqual(self.env.cr.fetchone()[0], 5)
+
+            token_portal = self._mint_oauth_token(self.portal_user)
+            self.mcp_config.sudo().write({"website_id": False})
+            self.env.flush_all()
+            session_id = self._open_mcp_session(token_portal)
+
+            # --- Case 1: Headless / no-website (website_id = False) ---
+            col_search = self._mcp_post(
+                token_portal,
+                "tools/call",
+                params={
+                    "name": "knowledge_collection_search",
+                    "arguments": {"query": "MH Knowledge Base (PGVector Test)"},
+                },
+                session_id=session_id,
+                req_id=20,
+            ).json()
+            self.assertFalse(col_search["result"].get("isError"), col_search)
+            self.assertIn(
+                "MH Knowledge Base (PGVector Test)",
+                col_search["result"]["content"][0]["text"],
+            )
+
+            ret_no_site = self._mcp_post(
+                token_portal,
+                "tools/call",
+                params={
+                    "name": retriever_tool.name,
+                    "arguments": {
+                        "query": "NAVIS-EX merge duplicate demo records transfer historical scans",
+                        "collection_id": str(collection.id),
+                        "top_k": 3,
+                        "top_n": 10,
+                        "similarity_cutoff": 0.5,
+                    },
+                },
+                session_id=session_id,
+                req_id=21,
+            ).json()
+            self.assertFalse(ret_no_site["result"].get("isError"), ret_no_site)
+            raw_no_site = ret_no_site["result"]["content"][0]["text"]
+            try:
+                payload_no_site = json.loads(raw_no_site)
+            except json.JSONDecodeError:
+                payload_no_site = ast.literal_eval(raw_no_site)
+            self.assertGreater(payload_no_site["examined_candidates"], 0)
+            self.assertGreater(payload_no_site["total_chunks"], 0)
+            returned_names = {r["resource_name"] for r in payload_no_site["results"]}
+            self.assertIn(art_navis.name, returned_names)
+            self.assertNotIn(art_internal.name, returned_names)
+            self.assertNotIn(art_draft.name, returned_names)
+            self.assertNotIn(art_other_grp.name, returned_names)
+
+            # Direct article retrieval by ID (if mh_get_knowledge_article tool is installed)
+            has_get_article = bool(
+                self.env["llm.tool"].sudo().search(
+                    [("name", "=", "mh_get_knowledge_article"), ("active", "=", True)],
+                    limit=1,
+                )
+            )
+            if has_get_article:
+                direct_ok = self._mcp_post(
+                    token_portal,
+                    "tools/call",
+                    params={
+                        "name": "mh_get_knowledge_article",
+                        "arguments": {"article_id": art_navis.id},
+                    },
+                    session_id=session_id,
+                    req_id=22,
+                ).json()
+                self.assertFalse(direct_ok["result"].get("isError"), direct_ok)
+                self.assertIn(art_navis.name, direct_ok["result"]["content"][0]["text"])
+
+                direct_denied = self._mcp_post(
+                    token_portal,
+                    "tools/call",
+                    params={
+                        "name": "mh_get_knowledge_article",
+                        "arguments": {"article_id": art_internal.id},
+                    },
+                    session_id=session_id,
+                    req_id=23,
+                ).json()
+                self.assertTrue(direct_denied["result"].get("isError"), direct_denied)
+
+            # --- Case 2: Configured website_id = site_a ---
+            self.mcp_config.sudo().write({"website_id": self.site_a.id})
+            self.env.flush_all()
+
+            ret_site_a = self._mcp_post(
+                token_portal,
+                "tools/call",
+                params={
+                    "name": retriever_tool.name,
+                    "arguments": {
+                        "query": "NAVIS-EX merge duplicate demo records transfer historical scans",
+                        "collection_id": str(collection.id),
+                        "top_k": 3,
+                        "top_n": 10,
+                        "similarity_cutoff": 0.5,
+                    },
+                },
+                session_id=session_id,
+                req_id=24,
+            ).json()
+            self.assertFalse(ret_site_a["result"].get("isError"), ret_site_a)
+            raw_site_a = ret_site_a["result"]["content"][0]["text"]
+            try:
+                payload_site_a = json.loads(raw_site_a)
+            except json.JSONDecodeError:
+                payload_site_a = ast.literal_eval(raw_site_a)
+            self.assertGreater(payload_site_a["examined_candidates"], 0)
+            site_a_names = {r["resource_name"] for r in payload_site_a["results"]}
+            self.assertIn(art_navis.name, site_a_names)
+            self.assertNotIn(art_site_b.name, site_a_names)
+            self.assertNotIn(art_internal.name, site_a_names)
+            self.assertNotIn(art_draft.name, site_a_names)
+            self.assertNotIn(art_other_grp.name, site_a_names)
+
+            # --- Case 3: Internal direct retriever (authorized vs unauthorized) ---
+            kb_user_group = self.env.ref("mh_knowledgebase.group_mh_knowledgebase_user")
+            internal_kb_user = self.env["res.users"].sudo().create(
+                {
+                    "name": "Internal KB Reader",
+                    "login": "internal_kb_reader_pgv@example.com",
+                    "company_id": self.company_a.id,
+                    "company_ids": [(6, 0, [self.company_a.id])],
+                    "group_ids": [(6, 0, [self.internal_group.id, kb_user_group.id])],
+                }
+            )
+            internal_res = retriever_tool.with_user(
+                internal_kb_user
+            ).knowledge_retriever_execute(
+                query="NAVIS-EX merge duplicate demo records transfer historical scans",
+                collection_id=collection.id,
+                top_k=3,
+                top_n=10,
+                similarity_cutoff=0.5,
+            )
+            self.assertGreater(internal_res["examined_candidates"], 0)
+            self.assertGreater(internal_res["total_chunks"], 0)
+            internal_names = {r["resource_name"] for r in internal_res["results"]}
+            # Internal user sees internal article and does NOT see restricted kb_group articles
+            self.assertIn(art_internal.name, internal_names)
+            self.assertNotIn(art_navis.name, internal_names)
+            self.assertNotIn(art_other_grp.name, internal_names)
+
+            # Internal user without KB read ACL still sees examined_candidates > 0 but 0 disclosed chunks
+            unauth_internal_res = retriever_tool.with_user(
+                self.mcp_admin_a
+            ).knowledge_retriever_execute(
+                query="NAVIS-EX merge duplicate demo records transfer historical scans",
+                collection_id=collection.id,
+                top_k=3,
+                top_n=10,
+                similarity_cutoff=0.5,
+            )
+            self.assertGreater(unauth_internal_res["examined_candidates"], 0)
+            self.assertEqual(unauth_internal_res["total_chunks"], 0)
+
         self.mcp_config.sudo().write({"website_id": False})
         self.env.flush_all()
