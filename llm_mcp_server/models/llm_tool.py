@@ -28,12 +28,13 @@ class LLMTool(models.Model):
         the list to a selected subset.
         """
         config = self._get_mcp_server_config()
-        exposed_tools = config.get_exposed_tools()
+        exec_ctx = config._get_mcp_execution_context()
+        exposed_tools = config.with_context(**exec_ctx).get_exposed_tools()
         mcp_tools = []
 
         for tool in exposed_tools:
             # Get tool definition as dict
-            tool_definition = tool.get_tool_definition()
+            tool_definition = tool.with_context(**exec_ctx).get_tool_definition()
             # Convert to MCP Tool object
             mcp_tool = Tool(**tool_definition)
             mcp_tools.append(mcp_tool)
@@ -52,15 +53,20 @@ class LLMTool(models.Model):
 
         tool_arguments = params.get("arguments", {})
 
-        # Find the tool by name
-        tool = self.search([("name", "=", tool_name), ("active", "=", True)], limit=1)
         config = self._get_mcp_server_config()
-        if not tool or not config.is_tool_exposed(tool):
+        exec_ctx = config._get_mcp_execution_context()
+        scoped_self = self.with_context(**exec_ctx)
+
+        # Find the tool by name
+        tool = scoped_self.search(
+            [("name", "=", tool_name), ("active", "=", True)], limit=1
+        )
+        if not tool or not config.with_context(**exec_ctx).is_tool_exposed(tool):
             raise UserError(_("Tool '%s' not found or inactive") % tool_name)
 
         try:
             # Execute the tool
-            result = tool.execute(tool_arguments)
+            result = tool.with_context(**exec_ctx).execute(tool_arguments)
 
             # Return MCP CallToolResult
             content = [

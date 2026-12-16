@@ -12,7 +12,8 @@ class LLMKnowledgeChunk(models.Model):
         if not self or self.env.su:
             return self
         self.env["llm.knowledge.collection"]._llm_validate_company_context()
-        resources = self.sudo().mapped("resource_id")
+        chunks_sudo = self.sudo()
+        resources = chunks_sudo.mapped("resource_id")
         if not resources:
             return self.env["llm.knowledge.chunk"]
         authorized_resource_ids = set(
@@ -20,9 +21,12 @@ class LLMKnowledgeChunk(models.Model):
         )
         if not authorized_resource_ids:
             return self.env["llm.knowledge.chunk"]
-        return self.filtered(
-            lambda chunk: chunk.sudo().resource_id.id in authorized_resource_ids
-        )
+        allowed_ids = [
+            chunk.id
+            for chunk in chunks_sudo
+            if chunk.resource_id.id in authorized_resource_ids
+        ]
+        return self.browse(allowed_ids)
 
     def _llm_check_source_access(self):
         if self.env.su:

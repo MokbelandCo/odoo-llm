@@ -114,15 +114,63 @@ class LLMKnowledgeCollection(models.Model):
         for collection in self:
             collection.chunk_ids = collection.resource_ids.mapped("chunk_ids")
 
+    def _get_collection_resource_counts(self):
+        """Return ``{collection_id: distinct_resource_count}`` via batch SQL."""
+        counts = {}
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        for record in self - real:
+            counts[record.id] = len(record.resource_ids)
+        if not real:
+            return counts
+        self.env["llm.knowledge.collection"].flush_model(["resource_ids"])
+        self.env.cr.execute(
+            """
+            SELECT rel.collection_id, COUNT(DISTINCT rel.resource_id)
+            FROM llm_knowledge_resource_collection_rel rel
+            WHERE rel.collection_id IN %s
+            GROUP BY rel.collection_id
+            """,
+            (tuple(real.ids),),
+        )
+        for col_id, count in self.env.cr.fetchall():
+            counts[col_id] = count
+        return counts
+
+    def _get_collection_chunk_counts(self):
+        """Return ``{collection_id: distinct_chunk_count}`` via batch SQL without materializing chunk_ids."""
+        counts = {}
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        for record in self - real:
+            counts[record.id] = len(record.resource_ids.mapped("chunk_ids"))
+        if not real:
+            return counts
+        self.env["llm.knowledge.collection"].flush_model(["resource_ids"])
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id"])
+        self.env.cr.execute(
+            """
+            SELECT rel.collection_id, COUNT(DISTINCT c.id)
+            FROM llm_knowledge_resource_collection_rel rel
+            JOIN llm_knowledge_chunk c ON c.resource_id = rel.resource_id
+            WHERE rel.collection_id IN %s
+            GROUP BY rel.collection_id
+            """,
+            (tuple(real.ids),),
+        )
+        for col_id, count in self.env.cr.fetchall():
+            counts[col_id] = count
+        return counts
+
     @api.depends("resource_ids")
     def _compute_resource_count(self):
+        counts = self._get_collection_resource_counts()
         for record in self:
-            record.resource_count = len(record.resource_ids)
+            record.resource_count = counts.get(record.id, 0)
 
-    @api.depends("chunk_ids")
+    @api.depends("resource_ids", "resource_ids.chunk_ids")
     def _compute_chunk_count(self):
+        counts = self._get_collection_chunk_counts()
         for record in self:
-            record.chunk_count = len(record.chunk_ids)
+            record.chunk_count = counts.get(record.id, 0)
 
     @api.model_create_multi
     def create(self, vals_list):
