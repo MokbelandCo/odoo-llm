@@ -1,12 +1,15 @@
 import logging
 
-from pgvector import Vector
 from pgvector.psycopg2 import register_vector
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 
+from ..fields import format_vector_for_db, validate_and_normalize_vector
+
 _logger = logging.getLogger(__name__)
+
+_ALLOWED_QUERY_OPERATORS = {"<=>", "<->", "<#>"}
 
 
 class LLMStorePgVector(models.Model):
@@ -111,51 +114,211 @@ class LLMStorePgVector(models.Model):
 
         return True
 
+    def _get_expected_model_dimension(
+        self, embedding_model_id, collection=None, exclude_chunk_ids=None
+    ):
+        """Determine expected vector dimension from collection config and stored DB rows."""
+        configured_dim = (
+            int(collection.dimension)
+            if collection and collection.dimension and collection.dimension > 0
+            else None
+        )
+        cr = self.env.cr
+        if exclude_chunk_ids:
+            cr.execute(
+                """
+                SELECT vector_dims(embedding)
+                FROM llm_knowledge_chunk_embedding
+                WHERE embedding_model_id = %s
+                  AND embedding IS NOT NULL
+                  AND chunk_id NOT IN %s
+                LIMIT 1
+                """,
+                (embedding_model_id, tuple(exclude_chunk_ids)),
+            )
+        else:
+            cr.execute(
+                """
+                SELECT vector_dims(embedding)
+                FROM llm_knowledge_chunk_embedding
+                WHERE embedding_model_id = %s
+                  AND embedding IS NOT NULL
+                LIMIT 1
+                """,
+                (embedding_model_id,),
+            )
+        row = cr.fetchone()
+        existing_dim = int(row[0]) if row and row[0] else None
+
+        if configured_dim and existing_dim and configured_dim != existing_dim:
+            raise UserError(
+                _(
+                    "Configured collection dimension (%d) does not match existing "
+                    "stored embeddings (%d) for embedding model %d."
+                )
+                % (configured_dim, existing_dim, embedding_model_id)
+            )
+        return configured_dim or existing_dim
+
+    def _validate_pgvector_batch(
+        self, collection, ids, vectors, expected_dimension=None
+    ):
+        """Validate chunk IDs and vector payload before any DB mutation."""
+        if not ids or not isinstance(ids, (list, tuple)):
+            raise UserError(_("Must provide a non-empty list of chunk IDs."))
+        if vectors is None or not isinstance(vectors, (list, tuple)):
+            raise UserError(_("Must provide a non-empty list of vectors."))
+        if len(ids) != len(vectors):
+            raise UserError(
+                _(
+                    "Vector count mismatch: received %d vectors for %d chunk IDs."
+                )
+                % (len(vectors), len(ids))
+            )
+
+        normalized_ids = []
+        seen_ids = set()
+        for raw_id in ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+                raise UserError(_("Invalid chunk ID provided for vector insertion."))
+            if raw_id in seen_ids:
+                raise UserError(
+                    _("Duplicate chunk ID %d in vector insertion batch.") % raw_id
+                )
+            seen_ids.add(raw_id)
+            normalized_ids.append(raw_id)
+
+        existing_chunks = (
+            self.env["llm.knowledge.chunk"].sudo().browse(normalized_ids).exists()
+        )
+        if len(existing_chunks) != len(normalized_ids):
+            missing_count = len(normalized_ids) - len(existing_chunks)
+            raise UserError(
+                _(
+                    "Cannot insert embeddings: %d target chunk(s) do not exist."
+                )
+                % missing_count
+            )
+
+        batch_dim = expected_dimension
+        normalized_vectors = []
+        for idx, vector in enumerate(vectors):
+            try:
+                floats = validate_and_normalize_vector(
+                    vector, expected_dimension=batch_dim, allow_none=False
+                )
+            except ValueError as exc:
+                raise UserError(
+                    _(
+                        "Invalid vector for chunk %d (batch index %d) in collection %d: %s"
+                    )
+                    % (normalized_ids[idx], idx, collection.id, str(exc))
+                ) from exc
+            if batch_dim is None:
+                batch_dim = len(floats)
+            normalized_vectors.append(floats)
+
+        return normalized_ids, normalized_vectors, batch_dim
+
     def pgvector_insert_vectors(
         self, collection_id, vectors, metadata=None, ids=None, **kwargs
     ):
-        """Insert vectors into collection using batch operations"""
+        """Atomically replace, insert, and verify non-null vectors in PGVector.
+
+        Returns:
+            list[int]: The persisted chunk IDs on verified success.
+        """
         self.ensure_one()
 
-        # Check parameters
-        if not ids or len(ids) != len(vectors):
-            raise UserError(_("Must provide chunk IDs matching the vectors"))
-
-        # Get the collection
-        collection = self.env["llm.knowledge.collection"].browse(collection_id)
+        collection = (
+            self.env["llm.knowledge.collection"].sudo().browse(collection_id)
+        )
         if not collection.exists() or not collection.embedding_model_id:
-            return False
+            raise UserError(
+                _(
+                    "Collection %s does not exist or has no embedding model configured."
+                )
+                % collection_id
+            )
 
-        # Get the embedding model
         embedding_model_id = collection.embedding_model_id.id
+        expected_dim = self._get_expected_model_dimension(
+            embedding_model_id,
+            collection=collection,
+            exclude_chunk_ids=list(ids) if isinstance(ids, (list, tuple)) and ids else None,
+        )
+        normalized_ids, normalized_vectors, batch_dim = self._validate_pgvector_batch(
+            collection, ids, vectors, expected_dimension=expected_dim
+        )
 
-        # First, delete any existing embeddings for these chunks with this embedding model
-        # This handles the update case by replacing existing embeddings
-        if ids:
-            self.env["llm.knowledge.chunk.embedding"].search(
+        vals_list = [
+            {
+                "chunk_id": chunk_id,
+                "embedding_model_id": embedding_model_id,
+                "embedding": vector,
+            }
+            for chunk_id, vector in zip(normalized_ids, normalized_vectors, strict=True)
+        ]
+
+        embedding_model_env = self.env["llm.knowledge.chunk.embedding"].sudo()
+        with self.env.cr.savepoint():
+            embedding_model_env.search(
                 [
-                    ("chunk_id", "in", ids),
+                    ("chunk_id", "in", normalized_ids),
                     ("embedding_model_id", "=", embedding_model_id),
                 ]
             ).unlink()
 
-        # Prepare values for batch creation
-        vals_list = []
-        for chunk_id, vector in zip(ids, vectors):  # noqa: B905
-            vals_list.append(
-                {
-                    "chunk_id": chunk_id,
-                    "embedding_model_id": embedding_model_id,
-                    "embedding": vector,
-                }
+            created = embedding_model_env.create(vals_list)
+            created.flush_recordset(["chunk_id", "embedding_model_id", "embedding"])
+
+            self.env.cr.execute(
+                """
+                SELECT chunk_id, vector_dims(embedding)
+                FROM llm_knowledge_chunk_embedding
+                WHERE chunk_id IN %s
+                  AND embedding_model_id = %s
+                  AND embedding IS NOT NULL
+                """,
+                (tuple(normalized_ids), embedding_model_id),
+            )
+            persisted = dict(self.env.cr.fetchall())
+            missing_ids = [cid for cid in normalized_ids if cid not in persisted]
+            wrong_dim_ids = [
+                cid for cid, dim in persisted.items() if dim != batch_dim
+            ]
+            if missing_ids or wrong_dim_ids:
+                raise UserError(
+                    _(
+                        "PGVector post-persistence verification failed for collection %d "
+                        "(model %d): missing_or_null=%d, dimension_mismatch=%d."
+                    )
+                    % (
+                        collection.id,
+                        embedding_model_id,
+                        len(missing_ids),
+                        len(wrong_dim_ids),
+                    )
+                )
+
+        if not collection.dimension:
+            collection.write({"dimension": batch_dim})
+
+        # Index creation is separated from vector persistence so an index error
+        # never rolls back valid persisted vectors.
+        index_ok = self._create_vector_index(
+            embedding_model_id, dimensions=batch_dim
+        )
+        if not index_ok:
+            _logger.warning(
+                "PGVector vectors persisted for collection %s (model %s, %d chunks), "
+                "but vector index creation failed; queries will fall back to sequential scan.",
+                collection.id,
+                embedding_model_id,
+                len(normalized_ids),
             )
 
-        # Batch create all embeddings in a single operation
-        if vals_list:
-            self.env["llm.knowledge.chunk.embedding"].create(vals_list)
-
-        # Make sure the index exists
-        self._create_vector_index(embedding_model_id)
+        return list(normalized_ids)
 
     def pgvector_delete_vectors(self, collection_id, ids, **kwargs):
         """Delete vectors (embeddings) for specified chunk IDs"""
@@ -215,11 +378,22 @@ class LLMStorePgVector(models.Model):
         if not collection.exists() or not collection.embedding_model_id:
             return []
 
+        if query_operator not in _ALLOWED_QUERY_OPERATORS:
+            raise UserError(
+                _("Unsupported PGVector query operator: %s") % query_operator
+            )
+
         embedding_model_id = collection.embedding_model_id.id
 
-        # Format the query vector using pgvector's Vector class
+        # Format the query vector using pgvector's public Vector API
         register_vector(self.env.cr._cnx)
-        vector_str = Vector._to_db(query_vector)
+        try:
+            vector_str = format_vector_for_db(query_vector, allow_none=False)
+        except ValueError as exc:
+            raise UserError(
+                _("Invalid query vector for collection %s: %s")
+                % (collection_id, str(exc))
+            ) from exc
 
         # Build the query with proper index hints
         index_name = self._get_index_name(
@@ -231,7 +405,7 @@ class LLMStorePgVector(models.Model):
         # Join to llm_knowledge_chunk_embedding instead of directly using chunks
         query = f"""
             WITH query_vector AS (
-                SELECT '{vector_str}'::vector AS vec
+                SELECT %s::vector AS vec
             )
             SELECT {index_hint} e.chunk_id, 1 - (e.embedding {query_operator} query_vector.vec) as score
             FROM llm_knowledge_chunk_embedding e
@@ -248,16 +422,21 @@ class LLMStorePgVector(models.Model):
         """
 
         self.env.cr.execute(
-            query, (collection_id, embedding_model_id, min_similarity, limit, offset)
+            query,
+            (
+                vector_str,
+                collection_id,
+                embedding_model_id,
+                min_similarity,
+                limit,
+                offset,
+            ),
         )
         results = self.env.cr.fetchall()
 
         # Format results with chunk IDs as the main identifiers
         formatted_results = []
-        chunk_ids = []
-
         for chunk_id, score in results:
-            chunk_ids.append(chunk_id)
             formatted_results.append(
                 {
                     "id": chunk_id,
@@ -277,16 +456,13 @@ class LLMStorePgVector(models.Model):
         return f"{table_name}_emb_model_{embedding_model_id}_idx"
 
     def _create_vector_index(self, embedding_model_id, dimensions=None, force=False):
-        """Create a vector index for the specified embedding model"""
-        self.ensure_one()
+        """Create a vector index for the specified embedding model.
 
-        # Get the embedding model to determine dimensions if not provided
-        if not dimensions and embedding_model_id:
-            embedding_model = self.env["llm.model"].browse(embedding_model_id)
-            if embedding_model.exists():
-                # Generate a sample embedding to determine dimensions
-                sample_embedding = embedding_model.embedding("")[0]
-                dimensions = len(sample_embedding) if sample_embedding else None
+        Every DDL statement runs inside its own savepoint so an index creation
+        failure never aborts the caller's transaction or rolls back persisted
+        vectors.
+        """
+        self.ensure_one()
 
         cr = self.env.cr
         table_name = "llm_knowledge_chunk_embedding"
@@ -297,12 +473,11 @@ class LLMStorePgVector(models.Model):
         # Generate index name
         index_name = self._get_index_name(table_name, embedding_model_id)
 
-        # Check if index already exists
+        # Check if index already exists before trying to infer dimensions
         if force:
-            # Drop existing index if force is True
-            cr.execute(f"DROP INDEX IF EXISTS {index_name}")
+            with cr.savepoint():
+                cr.execute(f"DROP INDEX IF EXISTS {index_name}")
         else:
-            # Check if index exists
             cr.execute(
                 """
                     SELECT 1 FROM pg_indexes
@@ -310,11 +485,43 @@ class LLMStorePgVector(models.Model):
                 """,
                 (index_name,),
             )
-
-            # If index already exists, return early
             if cr.fetchone():
-                _logger.info(f"Index {index_name} already exists, skipping creation")
+                _logger.debug(
+                    "Index %s already exists, skipping creation", index_name
+                )
                 return True
+
+        # Infer dimensions from stored non-null embeddings first, falling back to provider
+        if not dimensions and embedding_model_id:
+            cr.execute(
+                """
+                SELECT vector_dims(embedding)
+                FROM llm_knowledge_chunk_embedding
+                WHERE embedding_model_id = %s
+                  AND embedding IS NOT NULL
+                LIMIT 1
+                """,
+                (embedding_model_id,),
+            )
+            row = cr.fetchone()
+            if row and row[0]:
+                dimensions = int(row[0])
+            else:
+                embedding_model = self.env["llm.model"].browse(embedding_model_id)
+                if embedding_model.exists():
+                    try:
+                        sample_embedding = embedding_model.embedding("")[0]
+                        dimensions = (
+                            len(sample_embedding) if sample_embedding else None
+                        )
+                    except Exception as exc:
+                        _logger.warning(
+                            "Could not infer dimensions from model %s for index %s: %s",
+                            embedding_model_id,
+                            index_name,
+                            exc,
+                        )
+                        return False
 
         # Determine the dimension specification
         dim_spec = f"({dimensions})" if dimensions else ""
@@ -322,49 +529,43 @@ class LLMStorePgVector(models.Model):
         # Determine index method
         index_method = self.pgvector_index_method or "ivfflat"
 
-        try:
-            # Create appropriate index for this embedding model
-            if index_method == "ivfflat":
-                # Create IVFFlat index
+        def _execute_index_ddl(method):
+            with cr.savepoint():
                 cr.execute(
                     f"""
                     CREATE INDEX {index_name} ON {table_name}
-                    USING ivfflat((embedding::vector{dim_spec}) vector_cosine_ops)
+                    USING {method}((embedding::vector{dim_spec}) vector_cosine_ops)
                     WHERE embedding_model_id = %s AND embedding IS NOT NULL
-                """,
+                    """,
                     (embedding_model_id,),
                 )
-            elif index_method == "hnsw":
-                # Try HNSW index if available in pgvector version
+
+        try:
+            if index_method == "hnsw":
                 try:
-                    cr.execute(
-                        f"""
-                        CREATE INDEX {index_name} ON {table_name}
-                        USING hnsw((embedding::vector{dim_spec}) vector_cosine_ops)
-                        WHERE embedding_model_id = %s AND embedding IS NOT NULL
-                    """,
-                        (embedding_model_id,),
-                    )
-                except Exception as e:
-                    # Fallback to IVFFlat if HNSW is not available
+                    _execute_index_ddl("hnsw")
+                except Exception as exc:
                     _logger.warning(
-                        f"HNSW index not supported, falling back to IVFFlat: {str(e)}"
+                        "HNSW index creation failed for %s, falling back to IVFFlat: %s",
+                        index_name,
+                        exc,
                     )
-                    cr.execute(
-                        f"""
-                        CREATE INDEX {index_name} ON {table_name}
-                        USING ivfflat((embedding::vector{dim_spec}) vector_cosine_ops)
-                        WHERE embedding_model_id = %s AND embedding IS NOT NULL
-                    """,
-                        (embedding_model_id,),
-                    )
+                    _execute_index_ddl("ivfflat")
+            else:
+                _execute_index_ddl("ivfflat")
 
             _logger.info(
-                f"Created vector index {index_name} for embedding model {embedding_model_id}"
+                "Created vector index %s for embedding model %s",
+                index_name,
+                embedding_model_id,
             )
             return True
-        except Exception as e:
-            _logger.error(f"Error creating vector index: {str(e)}")
+        except Exception as exc:
+            _logger.error(
+                "Error creating vector index %s (vector persistence unaffected): %s",
+                index_name,
+                exc,
+            )
             return False
 
     def _drop_vector_index(self, embedding_model_id=None):

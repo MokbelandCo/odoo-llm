@@ -286,6 +286,20 @@ class LLMMCPServerConfig(models.Model):
             return True
         return tool.id in config_sudo.tool_ids.ids
 
+    def _get_mcp_execution_context(self):
+        """Return trusted server-side context overrides for MCP tool discovery/calls.
+
+        Explicitly sets ``website_id=False`` so headless MCP requests never
+        inherit an HTTP host website when no website scope is configured.
+        Website integration modules override this to inject a validated
+        server-configured ``website_id``.
+        """
+        self.ensure_one()
+        return {
+            "mcp_server_config_id": self.id,
+            "website_id": False,
+        }
+
     def get_base_url(self):
         """Public origin used in OAuth metadata (no trailing slash)."""
         self.ensure_one()

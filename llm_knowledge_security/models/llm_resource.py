@@ -7,6 +7,9 @@ from odoo.osv import expression
 from .common import AUTHORIZATION_GUARD
 
 
+_SOURCE_AUTH_BATCH_SIZE = 1000
+
+
 class LLMResource(models.Model):
     _inherit = "llm.resource"
 
@@ -19,54 +22,110 @@ class LLMResource(models.Model):
     def _llm_source_authorized_records(self):
         """Return resources whose live source record, fields, and adapter allow read.
 
-        Checks are grouped by source model and evaluated as the actual requesting
-        user (never sudo). No authorization decision is cached across requests.
+        Checks are batched and grouped by source model and evaluated as the
+        actual requesting user (never sudo). No authorization decision is
+        cached across requests.
         """
         if not self or self.env.su:
             return self
-        by_model = defaultdict(lambda: self.env["llm.resource"])
-        res_id_by_resource = {}
-        for resource in self:
-            res_sudo = resource.sudo()
-            if not res_sudo.exists():
-                continue
-            if res_sudo.res_model and res_sudo.res_id and res_sudo.res_id > 0:
-                by_model[res_sudo.res_model] |= resource
-                res_id_by_resource[resource.id] = res_sudo.res_id
+        existing_sudo = self.sudo().exists()
+        if not existing_sudo:
+            return self.env["llm.resource"]
 
-        permitted = self.env["llm.resource"]
-        for model_name, resources in by_model.items():
+        rows = existing_sudo.read(["res_model", "res_id", "security_scope"])
+        by_model = defaultdict(list)
+        for row in rows:
+            res_model = row["res_model"]
+            res_id = row["res_id"]
+            if res_model and res_id and res_id > 0:
+                by_model[res_model].append((row["id"], res_id, row["security_scope"]))
+
+        use_default_fields_helper = (
+            type(self)._llm_source_index_fields is LLMResource._llm_source_index_fields
+        )
+        permitted_ids = set()
+        for model_name, items in by_model.items():
             if model_name not in self.env:
                 continue
             source_model = self.env[model_name]
             try:
                 source_model.check_access_rights("read")
-                source_ids = list({res_id_by_resource[r.id] for r in resources})
-                readable = source_model.search([("id", "in", source_ids)])
             except AccessError:
                 continue
-            readable_by_id = {record.id: record for record in readable}
-            for resource in resources:
-                source_record = readable_by_id.get(res_id_by_resource[resource.id])
+
+            distinct_source_ids = list({res_id for _rid, res_id, _scope in items})
+            readable_by_id = {}
+            access_failed = False
+            for start in range(0, len(distinct_source_ids), _SOURCE_AUTH_BATCH_SIZE):
+                batch_ids = distinct_source_ids[start : start + _SOURCE_AUTH_BATCH_SIZE]
+                try:
+                    readable = source_model.search([("id", "in", batch_ids)])
+                except AccessError:
+                    access_failed = True
+                    break
+                for rec in readable:
+                    readable_by_id[rec.id] = rec
+            if access_failed or not readable_by_id:
+                continue
+
+            has_fields_hook = hasattr(source_model, "llm_knowledge_index_fields")
+            has_resource_hook = hasattr(source_model, "llm_knowledge_resource_allowed")
+            field_access_cache = {}
+            guarded_self = self.with_context(_llm_authorization_guard=AUTHORIZATION_GUARD)
+
+            for resource_id, res_id, scope in items:
+                source_record = readable_by_id.get(res_id)
                 if not source_record:
                     continue
                 try:
-                    field_names = resource.with_context(
-                        _llm_authorization_guard=AUTHORIZATION_GUARD
-                    )._llm_source_index_fields(source_record)
-                    if any(fname not in source_model._fields for fname in field_names):
+                    if use_default_fields_helper:
+                        if has_fields_hook:
+                            field_names = list(
+                                source_record.llm_knowledge_index_fields(scope)
+                            )
+                        else:
+                            field_names = ["display_name"]
+                    else:
+                        field_names = guarded_self.browse(
+                            resource_id
+                        )._llm_source_index_fields(source_record)
+
+                    fields_key = tuple(field_names)
+                    fields_ok = field_access_cache.get(fields_key)
+                    if fields_ok is None:
+                        if any(fname not in source_model._fields for fname in field_names):
+                            fields_ok = False
+                        elif field_names:
+                            try:
+                                if hasattr(source_model, "_check_field_access"):
+                                    for fname in field_names:
+                                        source_model._check_field_access(
+                                            source_model._fields[fname], "read"
+                                        )
+                                else:
+                                    source_model.check_field_access_rights(
+                                        "read", field_names
+                                    )
+                                fields_ok = True
+                            except (AccessError, KeyError):
+                                fields_ok = False
+                        else:
+                            fields_ok = True
+                        field_access_cache[fields_key] = fields_ok
+
+                    if not fields_ok:
                         continue
-                    if field_names:
-                        source_model.check_field_access_rights("read", field_names)
-                    if (
-                        hasattr(source_record, "llm_knowledge_resource_allowed")
-                        and not source_record.llm_knowledge_resource_allowed(resource)
-                    ):
-                        continue
-                    permitted |= resource
+                    if has_resource_hook:
+                        resource = self.browse(resource_id)
+                        if not source_record.llm_knowledge_resource_allowed(resource):
+                            continue
+                    permitted_ids.add(resource_id)
                 except (AccessError, KeyError):
                     continue
-        return permitted
+
+        if not permitted_ids:
+            return self.env["llm.resource"]
+        return self.browse([rid for rid in self.ids if rid in permitted_ids])
 
     def _llm_authorized_records(self):
         """Return resources whose live source AND collection policy allow read."""
@@ -80,29 +139,57 @@ class LLMResource(models.Model):
         if not source_permitted:
             return source_permitted
 
-        all_collections = source_permitted.sudo().mapped("collection_ids")
+        self.env["llm.resource"].flush_model(["collection_ids", "owner_id"])
+        self.env.cr.execute(
+            """
+            SELECT resource_id, collection_id
+            FROM llm_knowledge_resource_collection_rel
+            WHERE resource_id IN %s
+            """,
+            (tuple(source_permitted.ids),),
+        )
+        col_ids_by_res = defaultdict(set)
+        all_col_ids = set()
+        for res_id, col_id in self.env.cr.fetchall():
+            col_ids_by_res[res_id].add(col_id)
+            all_col_ids.add(col_id)
+
         allowed_collection_ids = (
             set(
-                all_collections.with_env(self.env)
+                collection_model.browse(list(all_col_ids))
                 ._llm_collection_policy_authorized()
                 .ids
             )
-            if all_collections
+            if all_col_ids
             else set()
         )
 
-        permitted = self.env["llm.resource"]
-        for resource in source_permitted:
-            res_sudo = resource.sudo()
-            col_ids = set(res_sudo.collection_ids.ids)
+        unassigned_ids = [
+            rid for rid in source_permitted.ids if not col_ids_by_res.get(rid)
+        ]
+        owner_by_res = {}
+        if unassigned_ids and not is_external:
+            for row in (
+                self.env["llm.resource"]
+                .sudo()
+                .browse(unassigned_ids)
+                .read(["owner_id"])
+            ):
+                owner_val = row["owner_id"]
+                owner_by_res[row["id"]] = owner_val[0] if owner_val else False
+
+        current_uid = self.env.user.id
+        permitted_ids = []
+        for rid in source_permitted.ids:
+            col_ids = col_ids_by_res.get(rid)
             if not col_ids:
                 # Standalone unassigned content is owner-private for internal users only.
-                if not is_external and res_sudo.owner_id == self.env.user:
-                    permitted |= resource
+                if not is_external and owner_by_res.get(rid) == current_uid:
+                    permitted_ids.append(rid)
                 continue
             if col_ids & allowed_collection_ids:
-                permitted |= resource
-        return permitted
+                permitted_ids.append(rid)
+        return self.browse(permitted_ids)
 
     def _llm_check_source_access(self):
         if self.env.su:

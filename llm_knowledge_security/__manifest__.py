@@ -1,7 +1,7 @@
 {
     "name": "LLM Knowledge Security",
     "summary": "Live source authorization and collection policy for LLM knowledge",
-    "version": "17.0.1.0.0",
+    "version": "17.0.1.1.0",
     "category": "Technical",
     "author": "Mokbel and Co.",
     "website": "https://github.com/MokbelandCo/odoo-llm",

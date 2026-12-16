@@ -1,8 +1,12 @@
+from collections import defaultdict
+
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.osv import expression
 
 from .common import AUTHORIZATION_GUARD
+
+_DISCOVERY_EXISTENCE_BATCH_SIZE = 64
 
 
 class LLMKnowledgeCollection(models.Model):
@@ -87,12 +91,16 @@ class LLMKnowledgeCollection(models.Model):
         user_group_ids = set(self.env.user.groups_id.ids)
         is_external = self._llm_is_external_user()
 
-        policy_ok = self.env["llm.knowledge.collection"]
+        existing_sudo = self.sudo().exists()
+        if not existing_sudo:
+            return self.env["llm.knowledge.collection"]
+        existing_sudo.fetch(
+            ["active", "company_id", "allowed_group_ids", "source_model_id", "source_res_id"]
+        )
+
+        policy_ok_ids = set()
         by_model = {}
-        for collection in self:
-            col_sudo = collection.sudo()
-            if not col_sudo.exists():
-                continue
+        for col_sudo in existing_sudo:
             if is_external and not col_sudo.active:
                 continue
             if col_sudo.company_id and col_sudo.company_id.id not in companies:
@@ -106,11 +114,11 @@ class LLMKnowledgeCollection(models.Model):
                 # Broken/half-populated source link: deny by default.
                 continue
             if not has_model:
-                policy_ok |= collection
+                policy_ok_ids.add(col_sudo.id)
                 continue
             model_name = col_sudo.source_model_id.model
             by_model.setdefault(model_name, []).append(
-                (collection, col_sudo.source_res_id)
+                (col_sudo.id, col_sudo.source_res_id)
             )
 
         for model_name, items in by_model.items():
@@ -120,15 +128,109 @@ class LLMKnowledgeCollection(models.Model):
             try:
                 source_model.check_access_rights("read")
                 records = source_model.search(
-                    [("id", "in", list({res_id for _col, res_id in items}))]
+                    [("id", "in", list({res_id for _col_id, res_id in items}))]
                 )
             except AccessError:
                 continue
             readable_ids = set(records.ids)
-            for collection, res_id in items:
+            for col_id, res_id in items:
                 if res_id in readable_ids:
-                    policy_ok |= collection
-        return policy_ok
+                    policy_ok_ids.add(col_id)
+
+        if not policy_ok_ids:
+            return self.env["llm.knowledge.collection"]
+        return self.browse([cid for cid in self.ids if cid in policy_ok_ids])
+
+    def _llm_collection_resource_links(self):
+        """Return ``{collection_id: [resource_id, ...]}`` via a single SQL query."""
+        links = defaultdict(list)
+        if not self:
+            return links
+        self.env["llm.knowledge.collection"].flush_model(["resource_ids"])
+        self.env.cr.execute(
+            """
+            SELECT collection_id, resource_id
+            FROM llm_knowledge_resource_collection_rel
+            WHERE collection_id IN %s
+            ORDER BY collection_id, resource_id
+            """,
+            (tuple(self.ids),),
+        )
+        for col_id, res_id in self.env.cr.fetchall():
+            links[col_id].append(res_id)
+        return links
+
+    def _llm_filter_collections_with_authorized_resource(
+        self, include_empty=False, batch_size=_DISCOVERY_EXISTENCE_BATCH_SIZE
+    ):
+        """Keep collections with at least one source-authorized resource using early exit.
+
+        When ``include_empty`` is True (internal discovery), collections with no
+        resources are kept; when False (external visibility), empty collections
+        are excluded. Preserves the deterministic ordering of ``self``.
+        """
+        if not self or self._llm_security_bypass():
+            return self
+        links = self._llm_collection_resource_links()
+        visible_ids = set()
+        pending = {}
+        for col_id in self.ids:
+            res_ids = links.get(col_id)
+            if not res_ids:
+                if include_empty:
+                    visible_ids.add(col_id)
+            else:
+                pending[col_id] = (res_ids, 0)
+
+        checked_authorized = set()
+        checked_denied = set()
+        Resource = self.env["llm.resource"]
+
+        while pending:
+            batch_res_ids = []
+            batch_res_set = set()
+            # Collect a bounded batch of unchecked resource IDs across pending collections.
+            for col_id in list(pending):
+                res_ids, cursor = pending[col_id]
+                # First check if any already-known authorized resource resolves this collection.
+                resolved = False
+                collected = 0
+                while cursor < len(res_ids) and collected < batch_size:
+                    rid = res_ids[cursor]
+                    cursor += 1
+                    if rid in checked_authorized:
+                        visible_ids.add(col_id)
+                        del pending[col_id]
+                        resolved = True
+                        break
+                    if rid in checked_denied:
+                        continue
+                    if rid not in batch_res_set:
+                        batch_res_set.add(rid)
+                        batch_res_ids.append(rid)
+                    collected += 1
+                if not resolved:
+                    pending[col_id] = (res_ids, cursor)
+
+            if batch_res_ids:
+                newly_authorized = set(
+                    Resource.browse(batch_res_ids)._llm_source_authorized_records().ids
+                )
+                checked_authorized.update(newly_authorized)
+                checked_denied.update(batch_res_set - newly_authorized)
+
+            # Resolve or retire pending collections after evaluating the batch.
+            for col_id in list(pending):
+                res_ids, cursor = pending[col_id]
+                if any(rid in checked_authorized for rid in res_ids[:cursor]):
+                    visible_ids.add(col_id)
+                    del pending[col_id]
+                elif cursor >= len(res_ids):
+                    del pending[col_id]
+
+        if not visible_ids:
+            return self.env["llm.knowledge.collection"]
+        return self.browse([cid for cid in self.ids if cid in visible_ids])
 
     def _llm_authorized_collections(self):
         """Return collections authorized for the requesting user.
@@ -142,18 +244,80 @@ class LLMKnowledgeCollection(models.Model):
         permitted = self._llm_collection_policy_authorized()
         if not permitted or not self._llm_is_external_user():
             return permitted
+        return permitted._llm_filter_collections_with_authorized_resource(
+            include_empty=False
+        )
 
-        all_resources = permitted.sudo().mapped("resource_ids")
-        if not all_resources:
-            return self.env["llm.knowledge.collection"]
-        authorized_resource_ids = set(
-            all_resources.with_env(self.env)._llm_source_authorized_records().ids
+    def _llm_authorized_collection_resource_map(self):
+        """Return ``(links_by_col, authorized_res_ids)`` for persisted authorized collections."""
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        if not real or not self.env["llm.resource"].check_access_rights(
+            "read", raise_exception=False
+        ):
+            return {}, set()
+        authorized_cols = real._llm_collection_policy_authorized()
+        if not authorized_cols:
+            return {}, set()
+        links = authorized_cols._llm_collection_resource_links()
+        all_res_ids = list({rid for rids in links.values() for rid in rids})
+        if not all_res_ids:
+            return links, set()
+        authorized_res_ids = set(
+            self.env["llm.resource"]
+            .browse(all_res_ids)
+            ._llm_source_authorized_records()
+            .ids
         )
-        if not authorized_resource_ids:
-            return self.env["llm.knowledge.collection"]
-        return permitted.filtered(
-            lambda col: bool(set(col.sudo().resource_ids.ids) & authorized_resource_ids)
+        return links, authorized_res_ids
+
+    def _get_collection_resource_counts(self):
+        if self._llm_security_bypass():
+            return super()._get_collection_resource_counts()
+        counts = {}
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        for record in self - real:
+            counts[record.id] = len(record.resource_ids)
+        if not real:
+            return counts
+        links, authorized_res_ids = real._llm_authorized_collection_resource_map()
+        if not authorized_res_ids:
+            return counts
+        for col_id, res_ids in links.items():
+            counts[col_id] = sum(1 for rid in set(res_ids) if rid in authorized_res_ids)
+        return counts
+
+    def _get_collection_chunk_counts(self):
+        if self._llm_security_bypass():
+            return super()._get_collection_chunk_counts()
+        counts = {}
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        for record in self - real:
+            counts[record.id] = len(record.resource_ids.mapped("chunk_ids"))
+        if not real or not self.env["llm.knowledge.chunk"].check_access_rights(
+            "read", raise_exception=False
+        ):
+            return counts
+        links, authorized_res_ids = real._llm_authorized_collection_resource_map()
+        if not authorized_res_ids:
+            return counts
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id"])
+        self.env.cr.execute(
+            """
+            SELECT resource_id, COUNT(id)
+            FROM llm_knowledge_chunk
+            WHERE resource_id IN %s
+            GROUP BY resource_id
+            """,
+            (tuple(authorized_res_ids),),
         )
+        chunk_counts_by_res = dict(self.env.cr.fetchall())
+        for col_id, res_ids in links.items():
+            counts[col_id] = sum(
+                chunk_counts_by_res.get(rid, 0)
+                for rid in set(res_ids)
+                if rid in authorized_res_ids
+            )
+        return counts
 
     def _llm_check_collection_access(self):
         if self._llm_security_bypass():
@@ -336,19 +500,8 @@ class LLMKnowledgeCollection(models.Model):
         if self._llm_is_external_user():
             visible = collections
         else:
-            all_resources = collections.sudo().mapped("resource_ids")
-            auth_res_ids = (
-                set(
-                    all_resources.with_env(self.env)
-                    ._llm_source_authorized_records()
-                    .ids
-                )
-                if all_resources
-                else set()
-            )
-            visible = collections.filtered(
-                lambda item: not item.sudo().resource_ids
-                or bool(set(item.sudo().resource_ids.ids) & auth_res_ids)
+            visible = collections._llm_filter_collections_with_authorized_resource(
+                include_empty=True
             )
         page = visible[offset : offset + limit]
         validated_company_ids = set(companies.ids)

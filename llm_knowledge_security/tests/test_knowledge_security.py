@@ -869,3 +869,142 @@ class TestKnowledgeSecurity(TransactionCase):
                     res_ticket.with_user(ext_user).read(["content"])
                 with self.assertRaises(AccessError):
                     chunk_ticket.with_user(ext_user).read(["content"])
+
+    def test_chunk_count_decoupled_from_chunk_ids_and_query_budget(self):
+        """Count-only reads never materialize chunk_ids and keep SQL queries bounded (MH-1854)."""
+        col_empty = self._create_collection(
+            "Count Empty", allowed_group_ids=[(6, 0, self.internal_group.ids)]
+        )
+        col_main = self._create_collection(
+            "Count Main", allowed_group_ids=[(6, 0, self.internal_group.ids)]
+        )
+        col_shared = self._create_collection(
+            "Count Shared", allowed_group_ids=[(6, 0, self.internal_group.ids)]
+        )
+
+        # Seed 60 resources in col_main (3 chunks each) and share 10 of them with col_shared.
+        partners = self.env["res.partner"].create(
+            [{"name": f"Budget Partner {i}"} for i in range(60)]
+        )
+        resources = []
+        for idx, partner in enumerate(partners):
+            cols = col_main | col_shared if idx < 10 else col_main
+            res = self._create_resource(partner, collections=cols)
+            for seq in range(1, 4):
+                self._create_chunk(res, sequence=seq, content=f"Chunk {idx}-{seq}")
+            resources.append(res)
+
+        ColInternal = self.env["llm.knowledge.collection"].with_user(self.owner_user)
+        target_ids = [col_empty.id, col_main.id, col_shared.id]
+
+        # 1. Assert count-only web_search_read NEVER calls _compute_chunk_ids.
+        self.env.invalidate_all()
+        with patch.object(
+            type(ColInternal),
+            "_compute_chunk_ids",
+            side_effect=AssertionError("Count-only read must not compute chunk_ids"),
+        ):
+            sql_queries = 0
+            orig_execute = self.env.cr.execute
+
+            def counting_execute(*args, **kwargs):
+                nonlocal sql_queries
+                sql_queries += 1
+                return orig_execute(*args, **kwargs)
+
+            self.env.cr.execute = counting_execute
+            try:
+                result = ColInternal.web_search_read(
+                    domain=[("id", "in", target_ids)],
+                    specification={
+                        "name": {},
+                        "resource_count": {},
+                        "chunk_count": {},
+                    },
+                    limit=80,
+                )
+            finally:
+                self.env.cr.execute = orig_execute
+
+        by_name = {row["name"]: row for row in result["records"]}
+        self.assertEqual(by_name["Count Empty"]["resource_count"], 0)
+        self.assertEqual(by_name["Count Empty"]["chunk_count"], 0)
+        self.assertEqual(by_name["Count Main"]["resource_count"], 60)
+        self.assertEqual(by_name["Count Main"]["chunk_count"], 180)
+        self.assertEqual(by_name["Count Shared"]["resource_count"], 10)
+        self.assertEqual(by_name["Count Shared"]["chunk_count"], 30)
+        # Bounded/batched SQL budget: well below 1 query per resource (60 resources).
+        self.assertLess(sql_queries, 45, f"Expected batched queries, got {sql_queries}")
+
+        # 2. Explicit chunk_ids access still works accurately.
+        self.env.invalidate_all()
+        self.assertEqual(len(col_shared.with_user(self.owner_user).chunk_ids), 30)
+
+        # 3. Live mutation: removing a resource and deleting a chunk immediately updates counts.
+        with patch.object(type(self.store), "collection_exists", return_value=False):
+            col_shared.sudo().write({"resource_ids": [(3, resources[0].id)]})
+        resources[1].chunk_ids[:1].sudo().unlink()
+        self.env.invalidate_all()
+        self.assertEqual(col_shared.with_user(self.owner_user).resource_count, 9)
+        self.assertEqual(col_shared.with_user(self.owner_user).chunk_count, 26)
+
+        # 4. Immediate permission revocation drops unauthorized counts without reindex.
+        col_shared.sudo().write({"allowed_group_ids": [(6, 0, [self.llm_manager_group.id])]})
+        self.env.invalidate_all()
+        self.assertEqual(
+            col_shared.with_user(self.owner_user)._get_collection_chunk_counts().get(col_shared.id, 0),
+            0,
+        )
+
+    def test_early_exit_discovery_large_and_mostly_inaccessible(self):
+        """Discovery uses early exit without false negatives and preserves deterministic order (MH-1854)."""
+        # Create a collection with 80 resources where ONLY the last resource is readable by portal_user.
+        col_needle = self._create_collection(
+            "AAA Needle Collection",
+            allowed_group_ids=[(6, 0, (self.internal_group | self.portal_group).ids)],
+        )
+        col_denied = self._create_collection(
+            "AAB All Denied Collection",
+            allowed_group_ids=[(6, 0, (self.internal_group | self.portal_group).ids)],
+        )
+        col_empty = self._create_collection(
+            "AAC Empty Internal Collection",
+            allowed_group_ids=[(6, 0, (self.internal_group | self.portal_group).ids)],
+        )
+
+        # 79 denied records (other partners in company_a: readable by internal owner_user, denied to portal) + 1 readable record (portal's own partner).
+        denied_partners = self.env["res.partner"].sudo().create(
+            [{"name": f"Denied Partner {idx}", "company_id": self.company_a.id} for idx in range(79)]
+        )
+        for partner_rec in denied_partners:
+            self._create_resource(partner_rec, collections=col_needle | col_denied)
+        self._create_resource(self.portal_user.partner_id, collections=col_needle)
+
+        # Portal discovery finds col_needle (no false negative across batches) and hides col_denied & col_empty.
+        discovered = (
+            self.env["llm.knowledge.collection"]
+            .with_user(self.portal_user)
+            .llm_discover(query="AA", limit=50)
+        )
+        names = [item["name"] for item in discovered]
+        self.assertEqual(names, ["AAA Needle Collection"])
+
+        # Internal discovery keeps empty collections and preserves deterministic name ordering + pagination.
+        internal_page_1 = (
+            self.env["llm.knowledge.collection"]
+            .with_user(self.owner_user)
+            .llm_discover(query="AA", offset=0, limit=2)
+        )
+        internal_page_2 = (
+            self.env["llm.knowledge.collection"]
+            .with_user(self.owner_user)
+            .llm_discover(query="AA", offset=2, limit=2)
+        )
+        self.assertEqual(
+            [item["name"] for item in internal_page_1],
+            ["AAA Needle Collection", "AAB All Denied Collection"],
+        )
+        self.assertEqual(
+            [item["name"] for item in internal_page_2],
+            ["AAC Empty Internal Collection"],
+        )
