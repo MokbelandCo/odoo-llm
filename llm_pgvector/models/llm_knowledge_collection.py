@@ -4,6 +4,11 @@ from collections import defaultdict
 
 from odoo import _, models
 
+from odoo.addons.llm.utils.embedding_limits import (
+    classify_embedding_exception,
+    has_meaningful_text,
+)
+
 _logger = logging.getLogger(__name__)
 
 
@@ -111,11 +116,11 @@ class LLMKnowledgeCollectionPgVector(models.Model):
         return res
 
     def _pgvector_find_false_ready_resource_ids(self, collections):
-        """Return IDs of 'ready' resources in collections that have missing/NULL vectors or no chunks."""
+        """Return IDs of 'ready' resources in collections that have missing/NULL vectors, empty chunks, or no chunks."""
         if not collections:
             return []
         self.env["llm.resource"].flush_model(["state"])
-        self.env["llm.knowledge.chunk"].flush_model(["resource_id"])
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id", "content"])
         self.env["llm.knowledge.chunk.embedding"].flush_model(
             ["chunk_id", "embedding_model_id", "embedding"]
         )
@@ -141,6 +146,12 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                   )
                   OR EXISTS (
                       SELECT 1
+                      FROM llm_knowledge_chunk ce
+                      WHERE ce.resource_id = r.id
+                        AND TRIM(COALESCE(ce.content, '')) = ''
+                  )
+                  OR EXISTS (
+                      SELECT 1
                       FROM llm_knowledge_chunk c
                       LEFT JOIN llm_knowledge_chunk_embedding e
                         ON e.chunk_id = c.id
@@ -155,6 +166,263 @@ class LLMKnowledgeCollectionPgVector(models.Model):
             (tuple(collections.ids),),
         )
         return [row[0] for row in self.env.cr.fetchall()]
+
+    def _pgvector_scan_malformed_chunks(self, collections):
+        """Read-only scan for empty/whitespace-only and oversized chunks across ``collections``.
+
+        Returns a dict with:
+        - ``empty_chunk_ids``: ordered list of distinct empty/whitespace-only chunk IDs
+        - ``oversized_chunk_ids``: ordered list of distinct oversized chunk IDs
+        - ``empty_by_col``: ``{collection_id: set(chunk_ids)}``
+        - ``oversized_by_col``: ``{collection_id: set(chunk_ids)}``
+        """
+        empty_by_col = defaultdict(set)
+        oversized_by_col = defaultdict(set)
+        if not collections:
+            return {
+                "empty_chunk_ids": [],
+                "oversized_chunk_ids": [],
+                "empty_by_col": empty_by_col,
+                "oversized_by_col": oversized_by_col,
+            }
+
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id", "content"])
+        self.env["llm.knowledge.chunk.embedding"].flush_model(
+            ["chunk_id", "embedding_model_id", "embedding"]
+        )
+        cr = self.env.cr
+        col_ids = tuple(collections.ids)
+
+        # Model max_input_tokens lookup
+        col_model_map = {c.id: c.embedding_model_id for c in collections}
+        model_limits = {}
+        for emb_model in collections.mapped("embedding_model_id"):
+            model_limits[emb_model.id] = emb_model.get_embedding_limits()["max_input_tokens"]
+        min_model_limit = min(model_limits.values()) if model_limits else 8192
+        # Any chunk shorter than min_model_limit // 2 chars (and already embedded) cannot
+        # realistically exceed max_input_tokens; we ALWAYS inspect all missing/NULL chunks too.
+        char_threshold = max(1, min_model_limit // 2)
+
+        cr.execute(
+            """
+            SELECT DISTINCT c.id, rel.collection_id, c.content
+            FROM llm_knowledge_resource_collection_rel rel
+            JOIN llm_knowledge_collection col ON col.id = rel.collection_id
+            JOIN llm_knowledge_chunk c ON c.resource_id = rel.resource_id
+            LEFT JOIN llm_knowledge_chunk_embedding e
+              ON e.chunk_id = c.id
+             AND e.embedding_model_id = col.embedding_model_id
+            WHERE rel.collection_id IN %s
+              AND (
+                  TRIM(COALESCE(c.content, '')) = ''
+                  OR LENGTH(COALESCE(c.content, '')) >= %s
+                  OR e.id IS NULL
+                  OR e.embedding IS NULL
+              )
+            ORDER BY c.id ASC
+            """,
+            (col_ids, char_threshold),
+        )
+        token_cache = {}
+        empty_ids = set()
+        oversized_ids = set()
+        for chunk_id, col_id, content in cr.fetchall():
+            if not has_meaningful_text(content):
+                empty_ids.add(chunk_id)
+                empty_by_col[col_id].add(chunk_id)
+                continue
+            emb_model = col_model_map.get(col_id)
+            if not emb_model:
+                continue
+            cache_key = (chunk_id, emb_model.id)
+            tok_count = token_cache.get(cache_key)
+            if tok_count is None:
+                tok_count = emb_model.count_embedding_tokens(content)
+                token_cache[cache_key] = tok_count
+            if tok_count > model_limits[emb_model.id]:
+                oversized_ids.add(chunk_id)
+                oversized_by_col[col_id].add(chunk_id)
+
+        return {
+            "empty_chunk_ids": sorted(empty_ids),
+            "oversized_chunk_ids": sorted(oversized_ids),
+            "empty_by_col": empty_by_col,
+            "oversized_by_col": oversized_by_col,
+        }
+
+    def _pgvector_resequence_resource_chunks(self, resource):
+        """Resequence all remaining chunks of ``resource`` cleanly (1..N) without changing IDs."""
+        chunks = resource.chunk_ids.sudo().sorted(key=lambda c: (c.sequence, c.id))
+        for seq, chunk in enumerate(chunks, start=1):
+            if chunk.sequence != seq:
+                chunk.write({"sequence": seq})
+
+    def _pgvector_repair_empty_chunks(self, collections, empty_chunk_ids, max_items):
+        """Remove legacy empty/whitespace-only chunks while preserving valid sibling chunks."""
+        if not empty_chunk_ids or max_items <= 0:
+            return {
+                "empty_chunks_removed": 0,
+                "empty_resources_handled": 0,
+                "touched_resource_ids": set(),
+                "errors": [],
+            }
+
+        target_ids = empty_chunk_ids[:max_items]
+        Chunk = self.env["llm.knowledge.chunk"].sudo()
+        chunks = Chunk.browse(target_ids).exists()
+        by_resource = defaultdict(lambda: Chunk)
+        for chunk in chunks:
+            by_resource[chunk.resource_id] |= chunk
+
+        removed = 0
+        empty_resources_handled = 0
+        touched_resource_ids = set()
+        errors = []
+
+        for resource, res_empty_chunks in by_resource.items():
+            try:
+                with self.env.cr.savepoint():
+                    count_here = len(res_empty_chunks)
+                    res_empty_chunks.unlink()
+                    removed += count_here
+                    touched_resource_ids.add(resource.id)
+
+                    remaining_chunks = resource.sudo().chunk_ids
+                    if remaining_chunks:
+                        self._pgvector_resequence_resource_chunks(resource)
+                    else:
+                        if has_meaningful_text(resource.content):
+                            resource.sudo().write({"state": "parsed"})
+                            resource.sudo()._chunk_default()
+                            if resource.sudo().chunk_ids:
+                                resource.sudo().write(
+                                    {
+                                        "state": "chunked",
+                                        "indexing_outcome": "pending",
+                                        "indexing_outcome_reason": False,
+                                    }
+                                )
+                            else:
+                                resource.sudo()._mark_empty_content_outcome()
+                                empty_resources_handled += 1
+                        else:
+                            resource.sudo()._mark_empty_content_outcome()
+                            empty_resources_handled += 1
+            except Exception as exc:  # noqa: BLE001
+                err = f"empty_chunk_repair resource={resource.id}: {type(exc).__name__}: {exc}"
+                _logger.error("PGVector empty chunk repair failed (%s)", err)
+                errors.append(err)
+
+        return {
+            "empty_chunks_removed": removed,
+            "empty_resources_handled": empty_resources_handled,
+            "touched_resource_ids": touched_resource_ids,
+            "errors": errors,
+        }
+
+    def _pgvector_repair_oversized_chunks(self, collections, oversized_chunk_ids, max_items):
+        """Surgically replace oversized chunks with token-bounded splits, preserving valid siblings."""
+        if not oversized_chunk_ids or max_items <= 0:
+            return {
+                "oversized_chunks_repaired": 0,
+                "replacement_chunks_created": 0,
+                "touched_resource_ids": set(),
+                "errors": [],
+            }
+
+        target_ids = oversized_chunk_ids[:max_items]
+        Chunk = self.env["llm.knowledge.chunk"].sudo()
+        chunks = Chunk.browse(target_ids).exists()
+
+        repaired = 0
+        created_total = 0
+        touched_resource_ids = set()
+        errors = []
+
+        for chunk in chunks:
+            resource = chunk.resource_id.sudo()
+            try:
+                with self.env.cr.savepoint():
+                    # Determine ALL active PGVector collections & embedding models for this resource
+                    active_pg_cols = resource.collection_ids.sudo().filtered(
+                        lambda c: c.active
+                        and c.store_id
+                        and c.store_id.service == "pgvector"
+                        and c.embedding_model_id
+                    )
+                    required_models = (active_pg_cols | collections.filtered(
+                        lambda c: resource.id in c.resource_ids.ids
+                    )).mapped("embedding_model_id")
+
+                    parts = resource._split_content_to_chunks(
+                        chunk.content or "",
+                        embedding_models=required_models,
+                    )
+                    if not parts:
+                        # Fallback if content somehow had no meaningful text
+                        chunk.unlink()
+                        if not resource.chunk_ids and not has_meaningful_text(resource.content):
+                            resource._mark_empty_content_outcome()
+                        touched_resource_ids.add(resource.id)
+                        repaired += 1
+                        continue
+
+                    # Preserve exact relative position of the oversized chunk among siblings
+                    siblings = resource.chunk_ids.sudo().sorted(
+                        key=lambda c: (c.sequence, c.id)
+                    )
+                    base_meta = dict(chunk.metadata or {})
+                    total_parts = len(parts)
+                    new_vals = []
+                    for part_idx, part_text in enumerate(parts, start=1):
+                        meta = dict(base_meta)
+                        meta.update(
+                            {
+                                "repaired_from_chunk_id": chunk.id,
+                                "split_part": part_idx,
+                                "split_total": total_parts,
+                            }
+                        )
+                        new_vals.append(
+                            {
+                                "resource_id": resource.id,
+                                "sequence": chunk.sequence,
+                                "content": part_text,
+                                "metadata": meta,
+                            }
+                        )
+
+                    new_chunks = Chunk.create(new_vals)
+                    # Build deterministic ordered list replacing old chunk in-place
+                    ordered_chunks = []
+                    for sib in siblings:
+                        if sib.id == chunk.id:
+                            ordered_chunks.extend(new_chunks)
+                        else:
+                            ordered_chunks.append(sib)
+
+                    chunk.unlink()
+                    for seq, item in enumerate(ordered_chunks, start=1):
+                        if item.sequence != seq:
+                            item.write({"sequence": seq})
+
+                    if resource.state != "chunked":
+                        resource.write({"state": "chunked"})
+
+                    repaired += 1
+                    created_total += len(new_chunks)
+                    touched_resource_ids.add(resource.id)
+            except Exception as exc:  # noqa: BLE001
+                err = f"oversized_chunk_repair chunk={chunk.id} resource={resource.id}: {type(exc).__name__}: {exc}"
+                _logger.error("PGVector oversized chunk repair failed (%s)", err)
+                errors.append(err)
+
+        return {
+            "oversized_chunks_repaired": repaired,
+            "replacement_chunks_created": created_total,
+            "touched_resource_ids": touched_resource_ids,
+            "errors": errors,
+        }
 
     def pgvector_audit_embeddings(self):
         """Read-only preflight and post-repair audit across PGVector collections.
@@ -172,6 +440,9 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                     "deduplicated_pairs_to_repair": 0,
                     "deduplicated_null_pairs": 0,
                     "deduplicated_missing_pairs": 0,
+                    "empty_chunks": 0,
+                    "oversized_chunks": 0,
+                    "empty_content_resources": 0,
                     "estimated_total_chars": 0,
                     "estimated_total_tokens": 0,
                     "by_embedding_model": {},
@@ -327,6 +598,34 @@ class LLMKnowledgeCollectionPgVector(models.Model):
             total_chars += chars
 
         false_ready_global = self._pgvector_find_false_ready_resource_ids(collections)
+        malformed = self._pgvector_scan_malformed_chunks(collections)
+        empty_by_col = malformed["empty_by_col"]
+        oversized_by_col = malformed["oversized_by_col"]
+
+        self.env["llm.resource"].flush_model(["indexing_outcome"])
+        cr.execute(
+            """
+            SELECT rel.collection_id,
+                   COUNT(DISTINCT r.id) FILTER (WHERE r.indexing_outcome = 'empty_content')
+            FROM llm_knowledge_resource_collection_rel rel
+            JOIN llm_resource r ON r.id = rel.resource_id
+            WHERE rel.collection_id IN %s
+            GROUP BY rel.collection_id
+            """,
+            (col_ids,),
+        )
+        empty_content_by_col = dict(cr.fetchall())
+        cr.execute(
+            """
+            SELECT COUNT(DISTINCT r.id)
+            FROM llm_knowledge_resource_collection_rel rel
+            JOIN llm_resource r ON r.id = rel.resource_id
+            WHERE rel.collection_id IN %s
+              AND r.indexing_outcome = 'empty_content'
+            """,
+            (col_ids,),
+        )
+        empty_content_global = cr.fetchone()[0] or 0
 
         collection_reports = []
         for col in collections:
@@ -346,7 +645,10 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                     "ready_resources": r_stat.get("ready_resources", 0),
                     "chunked_resources": r_stat.get("chunked_resources", 0),
                     "false_ready_resources": false_ready_by_col.get(col.id, 0),
+                    "empty_content_resources": empty_content_by_col.get(col.id, 0),
                     "total_chunks": c_stat.get("total_chunks", 0),
+                    "empty_chunks": len(empty_by_col.get(col.id, ())),
+                    "oversized_chunks": len(oversized_by_col.get(col.id, ())),
                     "valid_embeddings": c_stat.get("valid_embeddings", 0),
                     "null_embeddings": null_emb,
                     "missing_embeddings": missing_emb,
@@ -362,6 +664,9 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                 "deduplicated_pairs_to_repair": total_pairs,
                 "deduplicated_null_pairs": total_null_pairs,
                 "deduplicated_missing_pairs": total_missing_pairs,
+                "empty_chunks": len(malformed["empty_chunk_ids"]),
+                "oversized_chunks": len(malformed["oversized_chunk_ids"]),
+                "empty_content_resources": empty_content_global,
                 "estimated_total_chars": total_chars,
                 "estimated_total_tokens": int(math.ceil(total_chars / 4.0))
                 if total_chars
@@ -421,11 +726,21 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                 "attempted_pairs": 0,
                 "repaired_pairs": 0,
                 "failed_pairs": 0,
+                "skipped_pairs": 0,
+                "unresolved_pairs": 0,
+                "empty_chunks_removed": 0,
+                "oversized_chunks_repaired": 0,
+                "replacement_chunks_created": 0,
+                "empty_resources_handled": 0,
                 "resources_reset_to_chunked": 0,
                 "resources_marked_ready": 0,
                 "remaining_pairs": before_audit["totals"][
                     "deduplicated_pairs_to_repair"
                 ],
+                "remaining_empty_chunks": before_audit["totals"].get("empty_chunks", 0),
+                "remaining_oversized_chunks": before_audit["totals"].get(
+                    "oversized_chunks", 0
+                ),
                 "remaining_false_ready_resources": before_audit["totals"][
                     "total_false_ready_resources"
                 ],
@@ -437,16 +752,44 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                 "collections": before_audit["collections"],
             }
 
-        # Step 1: Reset falsely-ready resources to 'chunked' without touching valid ones.
+        errors = []
+        touched_resource_ids = set()
+
+        # Step 1a: Reset falsely-ready resources to 'chunked' without touching valid ones.
         reset_ids = []
         if reset_false_ready:
             reset_ids = collections.pgvector_reset_false_ready_resources()
+            touched_resource_ids.update(reset_ids)
             if reset_ids and should_commit:
                 self.env.cr.commit()
+
+        # Step 1b & 1c: Surgically repair legacy empty and oversized chunks before embedding.
+        malformed = self._pgvector_scan_malformed_chunks(collections)
+        empty_repair = self._pgvector_repair_empty_chunks(
+            collections, malformed["empty_chunk_ids"], max_items=max_chunks
+        )
+        touched_resource_ids.update(empty_repair["touched_resource_ids"])
+        errors.extend(empty_repair["errors"])
+        if empty_repair["empty_chunks_removed"] and should_commit:
+            self.env.cr.commit()
+
+        remaining_malformed_budget = max(
+            0, max_chunks - empty_repair["empty_chunks_removed"]
+        )
+        oversized_repair = self._pgvector_repair_oversized_chunks(
+            collections,
+            malformed["oversized_chunk_ids"],
+            max_items=remaining_malformed_budget,
+        )
+        touched_resource_ids.update(oversized_repair["touched_resource_ids"])
+        errors.extend(oversized_repair["errors"])
+        if oversized_repair["oversized_chunks_repaired"] and should_commit:
+            self.env.cr.commit()
 
         # Step 2: Select bounded, deduplicated (chunk_id, embedding_model_id) pairs needing repair.
         # Pick one representative collection_id per (chunk_id, embedding_model_id) so shared
         # chunks are embedded exactly once per embedding model.
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id", "content"])
         cr = self.env.cr
         cr.execute(
             """
@@ -472,7 +815,6 @@ class LLMKnowledgeCollectionPgVector(models.Model):
 
         # Group pairs by (embedding_model_id, representative_collection_id)
         grouped = defaultdict(list)
-        touched_resource_ids = set(reset_ids)
         for chunk_id, model_id, col_id, res_id in rows:
             grouped[(model_id, col_id)].append(chunk_id)
             touched_resource_ids.add(res_id)
@@ -480,8 +822,9 @@ class LLMKnowledgeCollectionPgVector(models.Model):
         attempted_pairs = 0
         repaired_pairs = 0
         failed_pairs = 0
+        skipped_pairs = 0
+        unresolved_pairs = 0
         processed_chars = 0
-        errors = []
 
         Chunk = self.env["llm.knowledge.chunk"].sudo()
         Collection = self.env["llm.knowledge.collection"].sudo()
@@ -489,13 +832,36 @@ class LLMKnowledgeCollectionPgVector(models.Model):
         for (model_id, rep_col_id), chunk_ids in grouped.items():
             rep_collection = Collection.browse(rep_col_id)
             embedding_model = rep_collection.embedding_model_id
+            emb_limits = embedding_model.get_embedding_limits()
+            max_input_tokens = emb_limits["max_input_tokens"]
 
-            for start in range(0, len(chunk_ids), batch_size):
-                batch_chunk_ids = chunk_ids[start : start + batch_size]
-                batch_chunks = Chunk.browse(batch_chunk_ids)
-                # Preserve exact ordering of batch_chunk_ids
-                by_id = {c.id: c for c in batch_chunks}
-                ordered_chunks = [by_id[cid] for cid in batch_chunk_ids if cid in by_id]
+            all_chunks = Chunk.browse(chunk_ids)
+            by_id = {c.id: c for c in all_chunks}
+            ordered_all = [by_id[cid] for cid in chunk_ids if cid in by_id]
+
+            # Defensively filter any still-invalid chunks before provider call
+            eligible_chunks = []
+            for chunk in ordered_all:
+                if not has_meaningful_text(chunk.content):
+                    skipped_pairs += 1
+                    unresolved_pairs += 1
+                    errors.append(
+                        f"model={model_id} chunk={chunk.id} class=invalid_input retryable=False: empty content"
+                    )
+                    continue
+                tok_count = embedding_model.count_embedding_tokens(chunk.content)
+                if tok_count > max_input_tokens:
+                    skipped_pairs += 1
+                    unresolved_pairs += 1
+                    errors.append(
+                        f"model={model_id} chunk={chunk.id} class=input_too_long retryable=False: {tok_count} > {max_input_tokens} tokens"
+                    )
+                    continue
+                eligible_chunks.append(chunk)
+
+            for ordered_chunks in rep_collection._iter_embedding_batches(
+                eligible_chunks, batch_size
+            ):
                 if not ordered_chunks:
                     continue
 
@@ -522,10 +888,14 @@ class LLMKnowledgeCollectionPgVector(models.Model):
                     if should_commit:
                         self.env.cr.commit()
                 except Exception as exc:
+                    error_class, retryable = classify_embedding_exception(exc)
                     failed_pairs += len(ordered_ids)
+                    if not retryable:
+                        unresolved_pairs += len(ordered_ids)
                     err_summary = (
                         f"model={model_id} collection={rep_col_id} "
-                        f"batch_size={len(ordered_ids)}: {type(exc).__name__}: {exc}"
+                        f"batch_size={len(ordered_ids)} class={error_class} "
+                        f"retryable={retryable}: {type(exc).__name__}: {exc}"
                     )
                     _logger.error("PGVector repair batch failed (%s)", err_summary)
                     errors.append(err_summary)
@@ -557,7 +927,11 @@ class LLMKnowledgeCollectionPgVector(models.Model):
         )
         if ready_ids:
             self.env["llm.resource"].sudo().browse(list(ready_ids)).write(
-                {"state": "ready"}
+                {
+                    "state": "ready",
+                    "indexing_outcome": "ok",
+                    "indexing_outcome_reason": False,
+                }
             )
 
         # Step 4: Refresh vector_count stats and commit final state updates.
@@ -572,9 +946,19 @@ class LLMKnowledgeCollectionPgVector(models.Model):
             "attempted_pairs": attempted_pairs,
             "repaired_pairs": repaired_pairs,
             "failed_pairs": failed_pairs,
+            "skipped_pairs": skipped_pairs,
+            "unresolved_pairs": unresolved_pairs,
+            "empty_chunks_removed": empty_repair["empty_chunks_removed"],
+            "oversized_chunks_repaired": oversized_repair["oversized_chunks_repaired"],
+            "replacement_chunks_created": oversized_repair["replacement_chunks_created"],
+            "empty_resources_handled": empty_repair["empty_resources_handled"],
             "resources_reset_to_chunked": len(reset_ids),
             "resources_marked_ready": len(ready_ids),
             "remaining_pairs": after_audit["totals"]["deduplicated_pairs_to_repair"],
+            "remaining_empty_chunks": after_audit["totals"].get("empty_chunks", 0),
+            "remaining_oversized_chunks": after_audit["totals"].get(
+                "oversized_chunks", 0
+            ),
             "remaining_false_ready_resources": after_audit["totals"][
                 "total_false_ready_resources"
             ],

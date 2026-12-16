@@ -7,6 +7,11 @@ from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools.safe_eval import safe_eval
 
+from odoo.addons.llm.utils.embedding_limits import (
+    classify_embedding_exception,
+    has_meaningful_text,
+)
+
 from .llm_resource_chunker import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
 
 _logger = logging.getLogger(__name__)
@@ -727,8 +732,35 @@ class LLMKnowledgeCollection(models.Model):
         # Preserve backwards compatibility for external store adapters that return None on success.
         return True
 
+    def _iter_embedding_batches(self, chunks, batch_size):
+        """Yield sub-batches of ``chunks`` respecting item count and model batch token limits."""
+        self.ensure_one()
+        emb_model = self.embedding_model_id
+        limits = emb_model.get_embedding_limits()
+        effective_max_items = max(
+            1, min(int(batch_size or 50), limits["max_batch_size"])
+        )
+        max_batch_tokens = limits.get("max_batch_tokens")
+
+        current_batch = []
+        current_tokens = 0
+        for chunk in chunks:
+            tok_count = emb_model.count_embedding_tokens(chunk.content or "")
+            if current_batch and (
+                len(current_batch) >= effective_max_items
+                or (max_batch_tokens and current_tokens + tok_count > max_batch_tokens)
+            ):
+                yield current_batch
+                current_batch = []
+                current_tokens = 0
+            current_batch.append(chunk)
+            current_tokens += tok_count
+
+        if current_batch:
+            yield current_batch
+
     def _filter_ready_resource_ids(self, candidate_resource_ids):
-        """Return only resource IDs that have at least one chunk and satisfy store persistence checks.
+        """Return only resource IDs that have at least one nonempty chunk and satisfy store checks.
 
         Store-specific modules (such as llm_pgvector) extend this hook to verify
         that every expected chunk has a valid persisted vector for all required
@@ -737,12 +769,15 @@ class LLMKnowledgeCollection(models.Model):
         self.ensure_one()
         if not candidate_resource_ids:
             return set()
-        self.env["llm.knowledge.chunk"].flush_model(["resource_id"])
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id", "content"])
         self.env.cr.execute(
             """
-            SELECT DISTINCT resource_id
-            FROM llm_knowledge_chunk
-            WHERE resource_id IN %s
+            SELECT c.resource_id
+            FROM llm_knowledge_chunk c
+            WHERE c.resource_id IN %s
+            GROUP BY c.resource_id
+            HAVING COUNT(c.id) > 0
+               AND COUNT(c.id) FILTER (WHERE TRIM(COALESCE(c.content, '')) = '') = 0
             """,
             (tuple(candidate_resource_ids),),
         )
@@ -826,15 +861,19 @@ class LLMKnowledgeCollection(models.Model):
                 len(resource_target_chunks),
             )
 
-            # Process in batches
-            for batch_num, i in enumerate(range(0, total_chunks, batch_size)):
-                batch = chunks_to_process[i : i + batch_size]
-                batch_start_index = i
-                batch_end_index = i + len(batch) - 1
+            # Process in batches respecting both batch_size and provider token/item limits
+            batches = list(collection._iter_embedding_batches(chunks_to_process, batch_size))
+            emb_limits = collection.embedding_model_id.get_embedding_limits()
+            max_input_tokens = emb_limits["max_input_tokens"]
+            batch_offset = 0
+            for batch_num, batch in enumerate(batches):
+                batch_start_index = batch_offset
+                batch_end_index = batch_offset + len(batch) - 1
+                batch_offset += len(batch)
                 _logger.info(
                     "Processing batch %d/%d (chunks %d-%d)...",
                     batch_num + 1,
-                    (total_chunks + batch_size - 1) // batch_size,
+                    len(batches),
                     batch_start_index,
                     batch_end_index,
                 )
@@ -844,8 +883,23 @@ class LLMKnowledgeCollection(models.Model):
                 metadata_list = []
                 chunk_ids_in_batch = []  # IDs for this specific batch
                 resource_ids_in_batch = set()  # Resources touched in this batch
+                invalid_batch_reasons = []
 
                 for chunk in batch:
+                    resource_ids_in_batch.add(chunk.resource_id.id)
+                    if not has_meaningful_text(chunk.content):
+                        invalid_batch_reasons.append(
+                            f"chunk {chunk.id} is empty/whitespace-only"
+                        )
+                        continue
+                    tok_count = collection.embedding_model_id.count_embedding_tokens(
+                        chunk.content
+                    )
+                    if tok_count > max_input_tokens:
+                        invalid_batch_reasons.append(
+                            f"chunk {chunk.id} has {tok_count} tokens (limit {max_input_tokens})"
+                        )
+                        continue
                     texts.append(chunk.content)
                     metadata = {
                         "resource_id": chunk.resource_id.id,
@@ -859,7 +913,21 @@ class LLMKnowledgeCollection(models.Model):
 
                     metadata_list.append(metadata)
                     chunk_ids_in_batch.append(chunk.id)
-                    resource_ids_in_batch.add(chunk.resource_id.id)
+
+                if invalid_batch_reasons:
+                    reason_summary = "; ".join(invalid_batch_reasons[:5])
+                    if len(invalid_batch_reasons) > 5:
+                        reason_summary += f" (+{len(invalid_batch_reasons) - 5} more)"
+                    error_msg = _(
+                        "Skipped invalid chunk(s) in batch %d before provider call: %s"
+                    ) % (batch_num + 1, reason_summary)
+                    _logger.error(error_msg)
+                    collection._post_styled_message(error_msg, message_type="error")
+                    if not chunk_ids_in_batch:
+                        self._post_resources_error(
+                            resource_ids_in_batch, reason_summary, batch_num
+                        )
+                        continue
 
                 try:
                     # Generate and validate embeddings before touching the store
@@ -880,7 +948,7 @@ class LLMKnowledgeCollection(models.Model):
 
                     # Mark chunks in this batch as successfully processed
                     successfully_processed_chunk_ids.update(chunk_ids_in_batch)
-                    processed_chunks_count += len(batch)
+                    processed_chunks_count += len(chunk_ids_in_batch)
 
                     _logger.info(
                         "Batch %d successful. Committing transaction.",
@@ -890,17 +958,20 @@ class LLMKnowledgeCollection(models.Model):
                     if getattr(self.env.cr.commit, "__name__", None) != "forbidden":
                         self.env.cr.commit()
                 except Exception as e:
+                    error_class, retryable = classify_embedding_exception(e)
                     # Format resource IDs for the message (never include vector contents)
                     resource_ids_str = ", ".join(
                         map(str, sorted(list(resource_ids_in_batch)))
                     )
                     error_msg = _(
-                        "Error processing batch %d (chunks %d-%d, resources [%s]): %s"
+                        "Error processing batch %d (chunks %d-%d, resources [%s], class=%s, retryable=%s): %s"
                     ) % (
                         batch_num + 1,
                         batch_start_index,
                         batch_end_index,
                         resource_ids_str,
+                        error_class,
+                        retryable,
                         str(e),
                     )
                     _logger.error(error_msg)
@@ -954,7 +1025,11 @@ class LLMKnowledgeCollection(models.Model):
                 len(fully_processed_resource_ids),
             )
             self.env["llm.resource"].browse(list(fully_processed_resource_ids)).write(
-                {"state": "ready"}
+                {
+                    "state": "ready",
+                    "indexing_outcome": "ok",
+                    "indexing_outcome_reason": False,
+                }
             )
             self.refresh_stats()
             # Final commit after state updates (skipped when cursor forbids commit in tests)

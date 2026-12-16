@@ -1,7 +1,9 @@
 import logging
 
 from odoo import _, api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
+
+from odoo.addons.llm.utils.embedding_limits import has_meaningful_text
 
 _logger = logging.getLogger(__name__)
 
@@ -57,6 +59,14 @@ class LLMKnowledgeChunk(models.Model):
     similarity = fields.Float(
         string="Similarity Score", store=False, compute="_compute_similarity"
     )
+
+    @api.constrains("content")
+    def _check_non_empty_content(self):
+        for chunk in self:
+            if not has_meaningful_text(chunk.content):
+                raise ValidationError(
+                    _("Knowledge chunk content cannot be empty or whitespace-only.")
+                )
 
     def _search_embedding(self, operator, value):
         """Search method for the embedding field.

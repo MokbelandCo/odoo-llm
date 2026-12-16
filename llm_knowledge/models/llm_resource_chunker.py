@@ -1,8 +1,15 @@
 import logging
-import re
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
+
+from odoo.addons.llm.utils.embedding_limits import (
+    DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+    DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+    conservative_token_count,
+)
+
+from ..utils.chunking import normalize_chunk_text, split_text_to_token_bounds
 
 _logger = logging.getLogger(__name__)
 
@@ -71,17 +78,127 @@ class LLMKnowledgeChunker(models.Model):
             "context": {"default_resource_id": self.id},
         }
 
+    def _get_effective_embedding_limits(self, embedding_models=None):
+        """Return ``(safe_limit, max_limit, strictest_model)`` across required embedding models.
+
+        When a resource belongs to multiple collections with different embedding models,
+        the strictest (minimum) token bound applies so every emitted chunk is valid for
+        every required model.
+        """
+        self.ensure_one()
+        models_rs = (
+            embedding_models
+            if embedding_models is not None
+            else self.collection_ids.sudo().mapped("embedding_model_id")
+        )
+        if not models_rs:
+            return (
+                DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+                DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+                self.env["llm.model"],
+            )
+
+        strictest_safe = None
+        strictest_max = None
+        strictest_model = self.env["llm.model"]
+        for emb_model in models_rs:
+            limits = emb_model.get_embedding_limits()
+            model_max = limits["max_input_tokens"]
+            model_safe = limits["safe_input_tokens"]
+            if strictest_safe is None or model_safe < strictest_safe:
+                strictest_safe = model_safe
+                strictest_max = model_max
+                strictest_model = emb_model
+            elif model_max < strictest_max:
+                strictest_max = model_max
+
+        return (
+            strictest_safe or DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+            strictest_max or DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+            strictest_model,
+        )
+
+    def _split_content_to_chunks(
+        self,
+        text,
+        target_chunk_size=None,
+        target_chunk_overlap=None,
+        embedding_models=None,
+    ):
+        """Split ``text`` into nonempty, model-bounded chunks using the strictest model limits."""
+        self.ensure_one()
+        safe_limit, _max_limit, strictest_model = self._get_effective_embedding_limits(
+            embedding_models=embedding_models
+        )
+        models_rs = (
+            embedding_models
+            if embedding_models is not None
+            else self.collection_ids.sudo().mapped("embedding_model_id")
+        )
+
+        if models_rs and len(models_rs) > 1:
+            # Conservative max across all required models' tokenizers so no model is exceeded
+            token_counter = lambda s: max(  # noqa: E731
+                m.count_embedding_tokens(s) for m in models_rs
+            )
+        elif strictest_model:
+            token_counter = strictest_model.count_embedding_tokens
+        else:
+            token_counter = conservative_token_count
+
+        target_size = (
+            self.target_chunk_size if target_chunk_size is None else target_chunk_size
+        )
+        overlap = (
+            self.target_chunk_overlap
+            if target_chunk_overlap is None
+            else target_chunk_overlap
+        )
+        return split_text_to_token_bounds(
+            text,
+            target_tokens=target_size,
+            max_tokens=safe_limit,
+            overlap_tokens=overlap,
+            token_counter=token_counter,
+        )
+
+    def _mark_empty_content_outcome(self, reason="No meaningful indexable content"):
+        """Explicitly record a genuinely contentless resource without creating empty chunks."""
+        self.ensure_one()
+        if self.chunk_ids:
+            self.chunk_ids.unlink()
+        self.write(
+            {
+                "state": "parsed",
+                "indexing_outcome": "empty_content",
+                "indexing_outcome_reason": reason,
+            }
+        )
+        self._post_styled_message(
+            _(
+                "Skipped chunking: %s (0 chunks created; no vectors required)."
+            )
+            % reason,
+            "info",
+        )
+        return False
+
     def chunk(self):
-        """Split the document into chunks"""
+        """Split the document into nonempty, token-bounded chunks"""
+        parsed_candidates = self.env["llm.resource"]
         for resource in self:
             if resource.state != "parsed":
                 _logger.warning(
                     "Resource %s must be in parsed state to create chunks", resource.id
                 )
                 continue
+            parsed_candidates |= resource
 
-        # Lock resources and process only the successfully locked ones
-        resources = self._lock()
+        if not parsed_candidates:
+            return False
+
+        # Lock only parsed resources and process the successfully locked ones
+        resources = parsed_candidates._lock()
         if not resources:
             return False
 
@@ -89,6 +206,11 @@ class LLMKnowledgeChunker(models.Model):
             # Process each resource
             for resource in resources:
                 try:
+                    # Explicitly handle genuinely contentless resources (not an error)
+                    if not normalize_chunk_text(resource.content):
+                        resource._mark_empty_content_outcome()
+                        continue
+
                     # Use appropriate chunker based on selection
                     success = False
                     if resource.chunker == "default":
@@ -102,14 +224,25 @@ class LLMKnowledgeChunker(models.Model):
 
                     if success:
                         # Mark as chunked
-                        resource.write({"state": "chunked"})
+                        resource.write(
+                            {
+                                "state": "chunked",
+                                "indexing_outcome": "pending",
+                                "indexing_outcome_reason": False,
+                            }
+                        )
                     else:
-                        resource._post_styled_message(
-                            "Failed to create chunks - no content or empty result",
-                            "warning",
+                        resource._mark_empty_content_outcome(
+                            "Chunker produced no meaningful text"
                         )
 
                 except Exception as e:
+                    resource.write(
+                        {
+                            "indexing_outcome": "error",
+                            "indexing_outcome_reason": type(e).__name__,
+                        }
+                    )
                     resource._post_styled_message(
                         f"Error chunking resource: {str(e)}", "error"
                     )
@@ -124,98 +257,41 @@ class LLMKnowledgeChunker(models.Model):
             raise UserError(_("Error in batch chunking: %s") % str(e)) from e
 
     def _chunk_default(self):
-        """
-        Default implementation for splitting document into chunks.
-        Uses a simple sentence-based splitting approach.
-        """
+        """Default implementation for splitting document into nonempty, token-bounded chunks."""
         self.ensure_one()
 
-        if not self.content:
-            raise UserError(_("No content to chunk"))
+        normalized = normalize_chunk_text(self.content)
+        if not normalized:
+            return False
 
         # Delete existing chunks
         self.chunk_ids.unlink()
 
-        # Get chunking parameters
-        chunk_size = self.target_chunk_size
-        chunk_overlap = min(
-            self.target_chunk_overlap, chunk_size // 2
-        )  # Ensure overlap is not too large
+        safe_limit, _max_limit, _strictest_model = (
+            self._get_effective_embedding_limits()
+        )
+        effective_target = min(self.target_chunk_size or DEFAULT_CHUNK_SIZE, safe_limit)
+        effective_overlap = min(
+            self.target_chunk_overlap or 0, effective_target // 2
+        )
 
-        # Split content into sentences (simple regex-based approach)
-        # Note: for a more sophisticated approach, consider using a NLP library
-        sentences = re.split(r"(?<=[.!?])\s+", self.content)
+        chunk_texts = self._split_content_to_chunks(normalized)
+        if not chunk_texts:
+            return False
 
-        # Function to estimate token count (approximation)
-        def estimate_tokens(text):
-            # Simple approximation: 1 token ≈ 4 characters for English text
-            return len(text) // 4
-
-        # Create chunks using a sliding window approach
-        chunks = []
-        current_chunk = []
-        current_size = 0
-
-        for _i, sentence in enumerate(sentences):
-            sentence_tokens = estimate_tokens(sentence)
-
-            # If a single sentence exceeds chunk size, we have to include it anyway
-            if current_size + sentence_tokens > chunk_size and current_chunk:
-                # Create a chunk from accumulated sentences
-                chunk_text = " ".join(current_chunk)
-                chunk_seq = len(chunks) + 1
-
-                # Create chunk record
-                chunk = self.env["llm.knowledge.chunk"].create(
-                    {
-                        "resource_id": self.id,
-                        "sequence": chunk_seq,
-                        "content": chunk_text,
-                        # Note: No need to set collection_ids as it's a related field
-                    }
-                )
-                chunks.append(chunk)
-
-                # Handle overlap: keep some sentences for the next chunk
-                overlap_tokens = 0
-                overlap_sentences = []
-
-                # Work backwards through current_chunk to build overlap
-                for sent in reversed(current_chunk):
-                    sent_tokens = estimate_tokens(sent)
-                    if overlap_tokens + sent_tokens <= chunk_overlap:
-                        overlap_sentences.insert(0, sent)
-                        overlap_tokens += sent_tokens
-                    else:
-                        break
-
-                # Start new chunk with overlap sentences
-                current_chunk = overlap_sentences
-                current_size = overlap_tokens
-
-            # Add current sentence to the chunk
-            current_chunk.append(sentence)
-            current_size += sentence_tokens
-
-        # Don't forget the last chunk if there's anything left
-        if current_chunk:
-            chunk_text = " ".join(current_chunk)
-            chunk_seq = len(chunks) + 1
-
-            # Create chunk record
-            chunk = self.env["llm.knowledge.chunk"].create(
-                {
-                    "resource_id": self.id,
-                    "sequence": chunk_seq,
-                    "content": chunk_text,
-                    # Note: No need to set collection_ids as it's a related field
-                }
-            )
-            chunks.append(chunk)
+        vals_list = [
+            {
+                "resource_id": self.id,
+                "sequence": seq,
+                "content": chunk_text,
+            }
+            for seq, chunk_text in enumerate(chunk_texts, start=1)
+        ]
+        chunks = self.env["llm.knowledge.chunk"].create(vals_list)
 
         # Post success message
         self._post_styled_message(
-            f"Created {len(chunks)} chunks (target size: {chunk_size}, overlap: {chunk_overlap})",
+            f"Created {len(chunks)} chunks (effective target: {effective_target} tokens, overlap: {effective_overlap})",
             "success",
         )
 

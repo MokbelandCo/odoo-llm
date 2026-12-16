@@ -52,10 +52,16 @@ class LLMResourceLlamaChunker(models.Model):
         return res
 
     def _create_chunks_from_nodes(self, nodes, get_extra_metadata=None):
-        """Create chunks from LlamaIndex nodes"""
+        """Create nonempty, token-bounded chunks from LlamaIndex nodes."""
         created_chunks = []
-        for idx, node in enumerate(nodes, 1):
-            metadata = (
+        seq = 1
+        for node in nodes:
+            raw_text = getattr(node, "text", None) or ""
+            bounded_parts = self._split_content_to_chunks(raw_text)
+            if not bounded_parts:
+                continue
+
+            base_metadata = (
                 {
                     **node.metadata,
                     "start_char_idx": getattr(node, "start_char_idx", None),
@@ -69,17 +75,24 @@ class LLMResourceLlamaChunker(models.Model):
             if get_extra_metadata:
                 extra_metadata = get_extra_metadata(node)
                 if extra_metadata:
-                    metadata.update(extra_metadata)
+                    base_metadata.update(extra_metadata)
 
-            chunk = self.env["llm.knowledge.chunk"].create(
-                {
-                    "resource_id": self.id,
-                    "sequence": idx,
-                    "content": node.text,
-                    "metadata": metadata,
-                }
-            )
-            created_chunks.append(chunk)
+            total_parts = len(bounded_parts)
+            for part_idx, part_text in enumerate(bounded_parts, 1):
+                metadata = dict(base_metadata)
+                if total_parts > 1:
+                    metadata["split_part"] = part_idx
+                    metadata["split_total"] = total_parts
+                chunk = self.env["llm.knowledge.chunk"].create(
+                    {
+                        "resource_id": self.id,
+                        "sequence": seq,
+                        "content": part_text,
+                        "metadata": metadata,
+                    }
+                )
+                created_chunks.append(chunk)
+                seq += 1
 
         return created_chunks
 
@@ -218,8 +231,11 @@ class LLMResourceLlamaChunker(models.Model):
                 )
                 continue
 
-        # Lock resources and process only the successfully locked ones
-        resources = self._lock()
+        # Lock only parsed resources and process the successfully locked ones
+        parsed_candidates = self.filtered(lambda r: r.state == "parsed")
+        if not parsed_candidates:
+            return False
+        resources = parsed_candidates._lock()
         if not resources:
             return False
 
@@ -227,6 +243,10 @@ class LLMResourceLlamaChunker(models.Model):
             # Process each resource
             for resource in resources:
                 try:
+                    if not resource.content or not resource.content.strip():
+                        resource._mark_empty_content_outcome()
+                        continue
+
                     success = False
 
                     # Use the appropriate chunker based on selection
@@ -251,14 +271,25 @@ class LLMResourceLlamaChunker(models.Model):
 
                     if success:
                         # Mark as chunked
-                        resource.write({"state": "chunked"})
+                        resource.write(
+                            {
+                                "state": "chunked",
+                                "indexing_outcome": "pending",
+                                "indexing_outcome_reason": False,
+                            }
+                        )
                     else:
-                        resource._post_styled_message(
-                            "Failed to create chunks - no content or empty result",
-                            "warning",
+                        resource._mark_empty_content_outcome(
+                            "Chunker produced no meaningful text"
                         )
 
                 except Exception as e:
+                    resource.write(
+                        {
+                            "indexing_outcome": "error",
+                            "indexing_outcome_reason": type(e).__name__,
+                        }
+                    )
                     resource._post_styled_message(
                         f"Error chunking resource: {str(e)}", "error"
                     )

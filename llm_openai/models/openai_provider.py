@@ -26,6 +26,10 @@ from odoo.addons.llm.models.llm_transcription import (
     create_live_session,
     get_live_session,
 )
+from odoo.addons.llm.utils.embedding_limits import (
+    LLMEmbeddingError,
+    classify_embedding_exception,
+)
 
 from ..utils.openai_capabilities import (
     CHAT_COMPLETIONS,
@@ -1025,12 +1029,81 @@ class LLMProvider(models.Model):
             yield {"tool_calls": tool_calls}
         yield {"finish_reason": finish_reason}
 
-    def openai_embedding(self, texts, model=None):
-        """Generate embeddings using OpenAI"""
-        model = self.get_model(model, "embedding")
+    OPENAI_EMBEDDING_MODEL_LIMITS = {
+        "text-embedding-3-small": {
+            "max_input_tokens": 8192,
+            "safe_input_tokens": 8191,
+            "max_batch_size": 2048,
+            "max_batch_tokens": 300000,
+            "tokenizer": "cl100k_base",
+            "source": "provider",
+        },
+        "text-embedding-3-large": {
+            "max_input_tokens": 8192,
+            "safe_input_tokens": 8191,
+            "max_batch_size": 2048,
+            "max_batch_tokens": 300000,
+            "tokenizer": "cl100k_base",
+            "source": "provider",
+        },
+        "text-embedding-ada-002": {
+            "max_input_tokens": 8191,
+            "safe_input_tokens": 8190,
+            "max_batch_size": 2048,
+            "max_batch_tokens": 300000,
+            "tokenizer": "cl100k_base",
+            "source": "provider",
+        },
+    }
 
-        response = self.client.embeddings.create(model=model.name, input=texts)
-        return [r.embedding for r in response.data]
+    def openai_embedding_limits(self, model):
+        """Return token and batch limits for OpenAI embedding models."""
+        model_name = (model.name or "").strip().lower() if model else ""
+        for prefix, limits in self.OPENAI_EMBEDDING_MODEL_LIMITS.items():
+            if model_name == prefix or model_name.startswith(f"{prefix}-"):
+                return dict(limits)
+        return {
+            "max_input_tokens": 8191,
+            "safe_input_tokens": 8190,
+            "max_batch_size": 2048,
+            "max_batch_tokens": 300000,
+            "tokenizer": "cl100k_base",
+            "source": "provider",
+        }
+
+    def openai_embedding(self, texts, model=None):
+        """Generate embeddings using OpenAI with structured non-sensitive error classification."""
+        model = self.get_model(model, "embedding")
+        try:
+            response = self.client.embeddings.create(model=model.name, input=texts)
+            return [r.embedding for r in response.data]
+        except LLMEmbeddingError:
+            raise
+        except APIError as error:
+            error_class, retryable = classify_embedding_exception(error)
+            status = getattr(error, "status_code", None)
+            body = getattr(error, "body", None)
+            detail = body.get("error", body) if isinstance(body, dict) else {}
+            detail = detail if isinstance(detail, dict) else {}
+            provider_msg = redact(detail.get("message") or str(error))
+            raise LLMEmbeddingError(
+                _(
+                    "OpenAI embedding failed for model %(model)s (%(error_class)s): %(msg)s"
+                )
+                % {
+                    "model": model.name,
+                    "error_class": error_class,
+                    "msg": provider_msg,
+                },
+                error_class=error_class,
+                retryable=retryable,
+                model_name=model.name,
+                details={
+                    "status": status,
+                    "code": detail.get("code"),
+                    "param": detail.get("param"),
+                },
+            ) from None
 
     OPENAI_TRANSCRIBE_MAX_BYTES = 25 * 1024 * 1024
     OPENAI_TRANSCRIBE_SUFFIXES = (

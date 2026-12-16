@@ -94,6 +94,25 @@ class LLMResource(models.Model):
         default="draft",
         tracking=True,
     )
+    indexing_outcome = fields.Selection(
+        [
+            ("pending", "Pending"),
+            ("ok", "Indexed"),
+            ("empty_content", "No Indexable Content"),
+            ("error", "Error"),
+        ],
+        string="Indexing Outcome",
+        default="pending",
+        copy=False,
+        readonly=True,
+        help="Explicit indexing outcome distinguishing genuinely contentless resources from errors.",
+    )
+    indexing_outcome_reason = fields.Char(
+        string="Indexing Outcome Reason",
+        copy=False,
+        readonly=True,
+        help="Non-sensitive summary of the last indexing outcome or error.",
+    )
     lock_date = fields.Datetime(
         string="Lock Date",
         tracking=True,

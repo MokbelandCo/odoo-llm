@@ -510,7 +510,7 @@ class LLMStorePgVector(models.Model):
                 embedding_model = self.env["llm.model"].browse(embedding_model_id)
                 if embedding_model.exists():
                     try:
-                        sample_embedding = embedding_model.embedding("")[0]
+                        sample_embedding = embedding_model.embedding("dimension_probe")[0]
                         dimensions = (
                             len(sample_embedding) if sample_embedding else None
                         )
