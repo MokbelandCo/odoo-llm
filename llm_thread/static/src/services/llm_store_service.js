@@ -160,7 +160,30 @@ export const llmStoreService = {
       },
 
       insertMailMessage(messageData) {
-        return mailStore.Message.insert(messageData, { html: true });
+        if (!messageData || typeof messageData !== "object") {
+          return null;
+        }
+        const { _store_data: relatedStoreData, ...messageValues } = messageData;
+        if (relatedStoreData && typeof relatedStoreData === "object") {
+          mailStore.insert(relatedStoreData);
+        }
+        const messageModel = mailStore["mail.message"];
+        if (!messageModel) {
+          throw new Error("mail.message model is not available in mail.store");
+        }
+        return messageModel.insert(messageValues);
+      },
+
+      _reconcileThreadMessages(threadId) {
+        const thread = mailStore.Thread.get({
+          model: "llm.thread",
+          id: threadId,
+        });
+        if (thread && typeof thread.fetchMessages === "function") {
+          thread.fetchMessages().catch((error) => {
+            console.warn(`Failed to reconcile messages for thread ${threadId}:`, error);
+          });
+        }
       },
 
       async ensureThreadLoaded(threadId) {
@@ -250,7 +273,7 @@ export const llmStoreService = {
         }
       },
 
-      generateStreamParams(threadId, message, attachmentIds = []) {
+      generateStreamParams(threadId, message, attachmentIds = [], options = {}) {
         const params = new URLSearchParams({ thread_id: threadId });
         if (message) {
           params.set("message", message);
@@ -265,7 +288,7 @@ export const llmStoreService = {
         return params;
       },
 
-      async startLLMStreaming(threadId, message, attachmentIds = []) {
+      async startLLMStreaming(threadId, message, attachmentIds = [], options = {}) {
         this.stopStreaming(threadId);
 
         this.streamingThreads.add(threadId);
@@ -281,14 +304,32 @@ export const llmStoreService = {
           };
 
           try {
-            const params = this.generateStreamParams(threadId, message, attachmentIds);
+            const params = this.generateStreamParams(
+              threadId,
+              message,
+              attachmentIds,
+              options
+            );
             const eventSource = new EventSource(`/llm/thread/generate?${params}`);
             eventSource._llmSettlePost = settle;
 
             this.eventSources.set(threadId, eventSource);
 
             eventSource.onmessage = (event) => {
-              const data = JSON.parse(event.data);
+              let data;
+              try {
+                data = JSON.parse(event.data);
+              } catch (error) {
+                console.error("Error parsing stream message:", error);
+                this._reconcileThreadMessages(threadId);
+                return;
+              }
+              try {
+                this.handleStreamMessage(threadId, data);
+              } catch (error) {
+                console.error("Error handling stream message:", error);
+                this._reconcileThreadMessages(threadId);
+              }
               if (
                 expectsUserPost &&
                 data.type === "message_create" &&
@@ -300,7 +341,6 @@ export const llmStoreService = {
               } else if (data.type === "done") {
                 settle({ posted: !expectsUserPost });
               }
-              this.handleStreamMessage(threadId, data);
             };
 
             eventSource.onerror = (error) => {
@@ -343,33 +383,52 @@ export const llmStoreService = {
         this.streamingThreads.delete(threadId);
       },
 
+      _attachMessageToThread(threadId, message) {
+        if (!message) {
+          return;
+        }
+        // Add message to the correct thread's messages collection (not the active thread)
+        const targetThread = mailStore.Thread.get({
+          model: "llm.thread",
+          id: threadId,
+        });
+        if (
+          targetThread &&
+          !targetThread.messages.some((m) => m.id === message.id)
+        ) {
+          targetThread.messages.push(message);
+        }
+      },
+
       handleStreamMessage(threadId, data) {
         switch (data.type) {
           case "message_create": {
+            let createdMessage = null;
+            try {
+              createdMessage = this.insertMailMessage(data.message);
+            } catch (error) {
+              console.error("Error inserting streamed message:", error);
+              this._reconcileThreadMessages(threadId);
+            }
             if (data.message?.llm_role === "user") {
               this._settleUserPostAck(threadId, { posted: true, message: data.message });
             }
-            const createdMessage = this.insertMailMessage(data.message);
-
-            // Add message to the correct thread's messages collection (not the active thread)
-            const createThread = mailStore.Thread.get({
-              model: "llm.thread",
-              id: threadId,
-            });
-            if (
-              createThread &&
-              createdMessage &&
-              !createThread.messages.some((m) => m.id === createdMessage.id)
-            ) {
-              createThread.messages.push(createdMessage);
-            }
+            this._attachMessageToThread(threadId, createdMessage);
             break;
           }
 
           case "message_chunk":
-          case "message_update":
-            this.insertMailMessage(data.message);
+          case "message_update": {
+            let updatedMessage = null;
+            try {
+              updatedMessage = this.insertMailMessage(data.message);
+            } catch (error) {
+              console.error("Error updating streamed message:", error);
+              this._reconcileThreadMessages(threadId);
+            }
+            this._attachMessageToThread(threadId, updatedMessage);
             break;
+          }
 
           case "error":
             console.error("Stream error:", data.error);

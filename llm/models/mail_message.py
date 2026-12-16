@@ -247,7 +247,15 @@ class MailMessage(models.Model):
         store.add(self)
         result = store.get_result()
 
-        return result["mail.message"][0]
+        message_data = result["mail.message"][0]
+        related_store_data = {
+            model: records
+            for model, records in result.items()
+            if model != "mail.message"
+        }
+        if related_store_data:
+            message_data["_store_data"] = related_store_data
+        return message_data
 
     def _get_attachments_by_mimetype(self, mimetypes):
         """Get attachments filtered by mimetype.
