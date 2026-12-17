@@ -1,6 +1,14 @@
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 
+from ..utils.embedding_limits import (
+    DEFAULT_FALLBACK_MAX_BATCH_SIZE,
+    DEFAULT_FALLBACK_MAX_BATCH_TOKENS,
+    DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+    DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+    count_tokens_for_model,
+    get_tokenizer_pair,
+)
 from .llm_media_capabilities import MediaCapabilities
 
 
@@ -234,6 +242,85 @@ class LLMModel(models.Model):
     def embedding(self, texts):
         """Generate embeddings using this model"""
         return self.provider_id.embedding(texts, model=self)
+
+    def get_embedding_limits(self):
+        """Return effective token and batch limits for this embedding model.
+
+        Combines provider-specific limits with optional explicit overrides on
+        ``model.model_info`` / ``model.details``, falling back to conservative
+        defaults when unknown.
+        """
+        self.ensure_one()
+        limits = {
+            "max_input_tokens": DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+            "safe_input_tokens": DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+            "max_batch_size": DEFAULT_FALLBACK_MAX_BATCH_SIZE,
+            "max_batch_tokens": DEFAULT_FALLBACK_MAX_BATCH_TOKENS,
+            "tokenizer": None,
+            "source": "fallback",
+        }
+        if self.provider_id and self.provider_id.service:
+            provider_limits = self.provider_id._embedding_limits_for_model(self)
+            if isinstance(provider_limits, dict):
+                limits.update({k: v for k, v in provider_limits.items() if v is not None})
+
+        # Allow explicit model-level overrides via details or model_info JSON fields.
+        for source_blob in (self.details, self.model_info):
+            if not isinstance(source_blob, dict):
+                continue
+            explicit_max = (
+                source_blob.get("max_input_tokens")
+                or source_blob.get("max_embedding_tokens")
+                or source_blob.get("context_length")
+            )
+            if isinstance(explicit_max, int) and explicit_max > 0:
+                limits["max_input_tokens"] = explicit_max
+                limits["source"] = "model_config"
+                if "safe_input_tokens" not in source_blob:
+                    limits["safe_input_tokens"] = min(
+                        limits["safe_input_tokens"], explicit_max
+                    )
+            explicit_safe = source_blob.get("safe_input_tokens")
+            if isinstance(explicit_safe, int) and explicit_safe > 0:
+                limits["safe_input_tokens"] = explicit_safe
+                limits["source"] = "model_config"
+            explicit_batch = source_blob.get("max_batch_size")
+            if isinstance(explicit_batch, int) and explicit_batch > 0:
+                limits["max_batch_size"] = explicit_batch
+            explicit_batch_tokens = source_blob.get("max_batch_tokens")
+            if isinstance(explicit_batch_tokens, int) and explicit_batch_tokens > 0:
+                limits["max_batch_tokens"] = explicit_batch_tokens
+            explicit_tok = source_blob.get("tokenizer")
+            if isinstance(explicit_tok, str) and explicit_tok.strip():
+                limits["tokenizer"] = explicit_tok.strip()
+
+        max_input = max(1, int(limits["max_input_tokens"]))
+        safe_input = max(1, min(int(limits["safe_input_tokens"]), max_input))
+        limits["max_input_tokens"] = max_input
+        limits["safe_input_tokens"] = safe_input
+        limits["max_batch_size"] = max(1, int(limits["max_batch_size"]))
+        if limits["max_batch_tokens"] is not None:
+            limits["max_batch_tokens"] = max(max_input, int(limits["max_batch_tokens"]))
+        return limits
+
+    def count_embedding_tokens(self, text):
+        """Count tokens for ``text`` using this model's tokenizer or conservative fallback."""
+        self.ensure_one()
+        limits = self.get_embedding_limits()
+        return count_tokens_for_model(
+            text,
+            model_name=self.name,
+            tokenizer_name=limits.get("tokenizer"),
+        )
+
+    def get_embedding_tokenizer(self):
+        """Return ``(encode_fn, decode_fn)`` for this embedding model, or ``(None, None)``."""
+        self.ensure_one()
+        limits = self.get_embedding_limits()
+        return get_tokenizer_pair(
+            encoding_name=limits.get("tokenizer"),
+            model_name=self.name,
+        )
 
     def generate(self, input_data, stream=False, **kwargs):
         """Generate content using this model

@@ -6,6 +6,15 @@ from datetime import datetime
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
 
+from ..utils.embedding_limits import (
+    DEFAULT_FALLBACK_MAX_BATCH_SIZE,
+    DEFAULT_FALLBACK_MAX_BATCH_TOKENS,
+    DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+    DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+    LLMEmbeddingError,
+    has_meaningful_text,
+)
+
 _logger = logging.getLogger(__name__)
 
 _AI_LOG_LIMIT = 100000
@@ -288,13 +297,118 @@ class LLMProvider(models.Model):
             )
         return ""
 
+    def _embedding_limits_for_model(self, model):
+        """Return provider-specific embedding limits for ``model`` or conservative defaults."""
+        self.ensure_one()
+        method = getattr(self, f"{self.service}_embedding_limits", None)
+        if method:
+            return method(model)
+        return {
+            "max_input_tokens": DEFAULT_FALLBACK_MAX_INPUT_TOKENS,
+            "safe_input_tokens": DEFAULT_FALLBACK_SAFE_INPUT_TOKENS,
+            "max_batch_size": DEFAULT_FALLBACK_MAX_BATCH_SIZE,
+            "max_batch_tokens": DEFAULT_FALLBACK_MAX_BATCH_TOKENS,
+            "tokenizer": None,
+            "source": "fallback",
+        }
+
+    def _validate_embedding_inputs(self, texts, model=None):
+        """Defensive pre-provider check enforcing nonempty inputs and token/batch limits."""
+        self.ensure_one()
+        resolved_model = self.get_model(model, "embedding")
+        if isinstance(texts, str):
+            items = [texts]
+        elif isinstance(texts, (list, tuple)):
+            items = list(texts)
+        else:
+            raise LLMEmbeddingError(
+                _("Embedding input must be a string or a list of strings."),
+                error_class="invalid_input",
+                retryable=False,
+                model_name=resolved_model.name,
+            )
+
+        if not items:
+            raise LLMEmbeddingError(
+                _("Embedding input list cannot be empty."),
+                error_class="invalid_input",
+                retryable=False,
+                model_name=resolved_model.name,
+            )
+
+        limits = resolved_model.get_embedding_limits()
+        max_input_tokens = limits["max_input_tokens"]
+        max_batch_size = limits["max_batch_size"]
+        max_batch_tokens = limits.get("max_batch_tokens")
+
+        if len(items) > max_batch_size:
+            raise LLMEmbeddingError(
+                _(
+                    "Embedding batch size %d exceeds maximum %d for model %s."
+                )
+                % (len(items), max_batch_size, resolved_model.name),
+                error_class="batch_limit",
+                retryable=False,
+                model_name=resolved_model.name,
+                details={"batch_size": len(items), "max_batch_size": max_batch_size},
+            )
+
+        total_tokens = 0
+        for idx, item in enumerate(items):
+            if not has_meaningful_text(item):
+                raise LLMEmbeddingError(
+                    _(
+                        "Embedding input[%d] for model %s is empty or whitespace-only."
+                    )
+                    % (idx, resolved_model.name),
+                    error_class="invalid_input",
+                    retryable=False,
+                    model_name=resolved_model.name,
+                    details={"index": idx},
+                )
+            tok_count = resolved_model.count_embedding_tokens(item)
+            if tok_count > max_input_tokens:
+                raise LLMEmbeddingError(
+                    _(
+                        "Embedding input[%d] for model %s has %d tokens, exceeding the maximum of %d tokens."
+                    )
+                    % (idx, resolved_model.name, tok_count, max_input_tokens),
+                    error_class="input_too_long",
+                    retryable=False,
+                    model_name=resolved_model.name,
+                    details={
+                        "index": idx,
+                        "tokens": tok_count,
+                        "max_input_tokens": max_input_tokens,
+                    },
+                )
+            total_tokens += tok_count
+
+        if max_batch_tokens and total_tokens > max_batch_tokens:
+            raise LLMEmbeddingError(
+                _(
+                    "Embedding batch for model %s totals %d tokens, exceeding the batch limit of %d tokens."
+                )
+                % (resolved_model.name, total_tokens, max_batch_tokens),
+                error_class="batch_limit",
+                retryable=False,
+                model_name=resolved_model.name,
+                details={
+                    "total_tokens": total_tokens,
+                    "max_batch_tokens": max_batch_tokens,
+                },
+            )
+
+        return resolved_model
+
     def embedding(self, texts, model=None):
         """Generate embeddings using this provider"""
+        resolved_model = self._validate_embedding_inputs(texts, model=model)
         return self._call_ai(
             "embedding",
-            model,
-            {"texts": texts},
-            lambda: self._dispatch("embedding", texts, model=model),
+            resolved_model,
+            {"texts_count": 1 if isinstance(texts, str) else len(texts)},
+            lambda: self._dispatch("embedding", texts, model=resolved_model),
         )
 
     def generate(self, input_data, model=None, stream=False, **kwargs):
