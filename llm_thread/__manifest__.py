@@ -32,7 +32,7 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.17.0",  # Last updated: mh-1863 chat Send/SSE attachment fix
+    "version": "17.0.1.18.0",  # Last updated: rename_current_thread accepts title or name
     "depends": ["base", "mail", "web", "llm", "llm_tool"],
     "pre_init_hook": "pre_init_hook",
     "author": "Apexive Solutions LLC",

@@ -1308,15 +1308,23 @@ class LLMThreadRenameTool(models.AbstractModel):
         name="rename_current_thread",
         description=(
             "Rename the current AI conversation thread when the user asks to "
-            "change or set its title. Only renames the active conversation."
+            "change or set its title. Pass the new title as title or name. "
+            "When both are provided, title is used if it is not blank. "
+            "Only renames the active conversation."
         ),
         read_only_hint=False,
         idempotent_hint=True,
         destructive_hint=False,
         open_world_hint=False,
     )
-    def rename_current_thread(self, name: str) -> dict:
-        """Rename the current AI conversation from trusted execution context."""
+    def rename_current_thread(
+        self, name: str | None = None, title: str | None = None
+    ) -> dict:
+        """Rename the current AI conversation from trusted execution context.
+
+        ``name`` and ``title`` are interchangeable. When both are set, a
+        non-blank ``title`` is used.
+        """
         message = self.env.context.get("message")
         if (
             not isinstance(message, models.BaseModel)
@@ -1333,7 +1341,10 @@ class LLMThreadRenameTool(models.AbstractModel):
             raise AccessError(
                 _("External participants cannot rename this conversation.")
             )
-        cleaned = name.strip() if isinstance(name, str) else ""
+        cleaned_title = title.strip() if isinstance(title, str) else ""
+        cleaned_name = name.strip() if isinstance(name, str) else ""
+        # A non-blank title wins when both arguments are passed.
+        cleaned = cleaned_title or cleaned_name
         if not cleaned:
             raise UserError(_("Conversation title cannot be empty."))
 

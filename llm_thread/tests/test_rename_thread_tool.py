@@ -119,6 +119,27 @@ class TestRenameThreadTool(TransactionCase):
         self.assertEqual(channel, self.alice.partner_id)
         self.assertEqual(payload, {"thread_id": thread.id, "name": "Quarterly Planning"})
 
+    def test_title_parameter_preferred_over_name(self):
+        thread = self._make_thread(self.alice, "Old Title")
+        msg = self._make_tool_message(thread)
+        tool = self.rename_tool.with_user(self.alice).with_context(message=msg)
+
+        result = tool.execute({"title": "  From Title  "})
+        self.assertEqual(result, {"renamed": True, "name": "From Title"})
+        self.assertEqual(thread.name, "From Title")
+
+        result = tool.execute({"name": "From Name", "title": "From Title Wins"})
+        self.assertEqual(result, {"renamed": True, "name": "From Title Wins"})
+        self.assertEqual(thread.name, "From Title Wins")
+
+        result = tool.execute({"name": "  Fallback Name  ", "title": "   "})
+        self.assertEqual(result, {"renamed": True, "name": "Fallback Name"})
+        self.assertEqual(thread.name, "Fallback Name")
+
+        with self.assertRaises(UserError):
+            tool.execute({"name": "  ", "title": ""})
+        self.assertEqual(thread.name, "Fallback Name")
+
     def test_blank_and_whitespace_names_rejected_without_notification(self):
         thread = self._make_thread(self.alice, "Stable Title")
         msg = self._make_tool_message(thread)
