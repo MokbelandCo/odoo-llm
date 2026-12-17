@@ -1,3 +1,4 @@
+import ast
 import json
 import re
 import threading
@@ -15,7 +16,30 @@ from .llm_mcp_bus_manager import (
 from .llm_mcp_security import canonical_resource
 
 DEFAULT_TIMEOUT = 30
+MAX_MCP_TEXT_PARSE_BYTES = 512 * 1024
 _AUTH_PARAM = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*("([^"]*)"|[^,\s]*)')
+
+
+def _parse_mcp_text_payload(text_content):
+    """Parse MCP text content as JSON, or bounded Python dict/list literal (legacy str(dict))."""
+    if not isinstance(text_content, str):
+        return {"result": text_content}
+    cleaned = text_content.strip()
+    if not cleaned:
+        return {"result": text_content}
+    if len(cleaned.encode("utf-8", errors="ignore")) <= MAX_MCP_TEXT_PARSE_BYTES:
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            pass
+        if cleaned[0] in ("{", "[") and cleaned[-1] in ("}", "]"):
+            try:
+                parsed = ast.literal_eval(cleaned)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return parsed
+    return {"result": text_content}
 
 
 class MCPAuthError(UserError):
@@ -337,14 +361,13 @@ class MCPHttpClient:
                 if content_item.get("type") == "text":
                     error_content += content_item.get("text", "")
             return {"error": error_content or "Tool execution failed"}
+        if isinstance(result.get("structuredContent"), (dict, list)):
+            return result["structuredContent"]
         content_result = {}
         for content_item in result.get("content") or []:
             if content_item.get("type") == "text":
                 text_content = content_item.get("text", "")
-                try:
-                    content_result = json.loads(text_content)
-                except json.JSONDecodeError:
-                    content_result = {"result": text_content}
+                content_result = _parse_mcp_text_payload(text_content)
         return content_result
 
 
