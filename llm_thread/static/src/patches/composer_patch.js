@@ -95,6 +95,10 @@ patch(Composer.prototype, {
     return false;
   },
 
+  getLLMSendOptions() {
+    return {};
+  },
+
   async sendMessage() {
     if (this.isLLMThread && this.llmStore) {
       if (this.isStreaming || this.llmVoiceState.busy || this.llmVoiceState.sending) {
@@ -110,9 +114,15 @@ patch(Composer.prototype, {
       }
 
       const threadId = this.props.composer.thread.id;
+      const sendOptions = this.getLLMSendOptions();
       this.llmVoiceState.sending = true;
       try {
-        const result = await this.llmStore.sendLLMMessage(threadId, content, attachmentIds);
+        const result = await this.llmStore.sendLLMMessage(
+          threadId,
+          content,
+          attachmentIds,
+          sendOptions
+        );
         if (!result?.posted) {
           return;
         }

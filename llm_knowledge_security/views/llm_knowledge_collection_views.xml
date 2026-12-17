@@ -5,11 +5,15 @@
         <field name="model">llm.knowledge.collection</field>
         <field name="inherit_id" ref="llm_knowledge.view_llm_knowledge_collection_form"/>
         <field name="arch" type="xml">
-            <xpath expr="//field[@name='description']" position="after">
-                <group string="Access &amp; Scope">
-                    <field name="company_id" groups="base.group_multi_company"/>
-                    <field name="allowed_group_ids" widget="many2many_tags"/>
-                    <field name="managed_key" groups="base.group_no_one"/>
+            <xpath expr="//sheet/notebook" position="before">
+                <group string="Security" name="security">
+                    <group>
+                        <field name="company_id" groups="base.group_multi_company"/>
+                        <field name="allowed_group_ids" widget="many2many_tags"/>
+                    </group>
+                    <group>
+                        <field name="managed_key" groups="base.group_no_one"/>
+                    </group>
                 </group>
             </xpath>
         </field>

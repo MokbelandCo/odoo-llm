@@ -108,17 +108,49 @@ class LLMToolKnowledgeRetriever(models.Model):
         result_data = []
         for item in secured["results"]:
             chunk = item["chunk"]
-            result_data.append(
-                {
-                    "content": chunk.content,
-                    "resource_name": chunk.resource_id.name,
-                    "resource_id": chunk.resource_id.id,
-                    "chunk_id": chunk.id,
-                    "chunk_name": chunk.name,
-                    "similarity": round(item["score"], 4),
-                    "similarity_percentage": f"{int(item['score'] * 100)}%",
-                }
-            )
+            resource = chunk.sudo().resource_id
+            source_model = resource.res_model if resource else None
+            source_res_id = resource.res_id if resource else None
+            entry = {
+                "content": chunk.content,
+                "resource_name": resource.name if resource else "",
+                "resource_id": resource.id if resource else False,
+                "chunk_id": chunk.id,
+                "chunk_name": chunk.name,
+                "chunk_sequence": chunk.sequence,
+                "collection_id": collection.id,
+                "collection_name": collection.name,
+                "collection_key": getattr(collection.sudo(), "managed_key", False) or False,
+                "source_model": source_model or False,
+                "source_res_id": source_res_id or False,
+                "similarity": round(item["score"], 4),
+                "similarity_percentage": f"{int(item['score'] * 100)}%",
+            }
+            if source_model and source_res_id and source_model in self.env:
+                source_cls = self.env[source_model]
+                if (
+                    not source_cls._abstract
+                    and not source_cls._transient
+                    and source_cls.check_access_rights("read", raise_exception=False)
+                ):
+                    source_rec = source_cls.search([("id", "=", source_res_id)], limit=1)
+                    if source_rec and hasattr(source_rec, "llm_knowledge_citation_metadata"):
+                        try:
+                            meta = source_rec.llm_knowledge_citation_metadata() or {}
+                        except Exception:
+                            meta = {}
+                        for key in (
+                            "article_id",
+                            "version_id",
+                            "version_name",
+                            "lang",
+                            "title",
+                            "url",
+                            "canonical_key",
+                        ):
+                            if meta.get(key) is not None:
+                                entry[key] = meta[key]
+            result_data.append(entry)
 
         can_read_model = self.env["llm.model"].check_access_rights(
             "read", raise_exception=False

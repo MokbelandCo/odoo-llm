@@ -257,9 +257,10 @@ class MCPController(http.Controller):
         """Handle tools/list method"""
         self._record_current_session_request("tools/list", request_id)
         config = self._get_request_config()
+        exec_ctx = config._get_mcp_execution_context()
         return (
             request.env["llm.tool"]
-            .with_context(mcp_server_config_id=config.id)
+            .with_context(**exec_ctx)
             .get_mcp_tools_list(params=params)
         )
 
@@ -281,9 +282,10 @@ class MCPController(http.Controller):
                 session.user_id = request.env.user.id
 
         config = self._get_request_config()
+        exec_ctx = config._get_mcp_execution_context()
         return (
             request.env["llm.tool"]
-            .with_context(mcp_server_config_id=config.id)
+            .with_context(**exec_ctx)
             .execute_mcp_tool(params=params)
         )
 

@@ -254,6 +254,7 @@
           >
                         <Composer
               t-if="threadComposer"
+              t-key="activeThread.id"
               composer="threadComposer"
               mode="'compact'"
               sidebar="false"

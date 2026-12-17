@@ -1,6 +1,11 @@
 import logging
+import math
+import threading
+
+import numpy as np
 
 from odoo import _, api, fields, models
+from odoo.sql_db import TestCursor
 from odoo.exceptions import UserError
 from odoo.tools.safe_eval import safe_eval
 
@@ -114,15 +119,63 @@ class LLMKnowledgeCollection(models.Model):
         for collection in self:
             collection.chunk_ids = collection.resource_ids.mapped("chunk_ids")
 
+    def _get_collection_resource_counts(self):
+        """Return ``{collection_id: distinct_resource_count}`` via batch SQL."""
+        counts = {}
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        for record in self - real:
+            counts[record.id] = len(record.resource_ids)
+        if not real:
+            return counts
+        self.env["llm.knowledge.collection"].flush_model(["resource_ids"])
+        self.env.cr.execute(
+            """
+            SELECT rel.collection_id, COUNT(DISTINCT rel.resource_id)
+            FROM llm_knowledge_resource_collection_rel rel
+            WHERE rel.collection_id IN %s
+            GROUP BY rel.collection_id
+            """,
+            (tuple(real.ids),),
+        )
+        for col_id, count in self.env.cr.fetchall():
+            counts[col_id] = count
+        return counts
+
+    def _get_collection_chunk_counts(self):
+        """Return ``{collection_id: distinct_chunk_count}`` via batch SQL without materializing chunk_ids."""
+        counts = {}
+        real = self.filtered(lambda r: isinstance(r.id, int))
+        for record in self - real:
+            counts[record.id] = len(record.resource_ids.mapped("chunk_ids"))
+        if not real:
+            return counts
+        self.env["llm.knowledge.collection"].flush_model(["resource_ids"])
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id"])
+        self.env.cr.execute(
+            """
+            SELECT rel.collection_id, COUNT(DISTINCT c.id)
+            FROM llm_knowledge_resource_collection_rel rel
+            JOIN llm_knowledge_chunk c ON c.resource_id = rel.resource_id
+            WHERE rel.collection_id IN %s
+            GROUP BY rel.collection_id
+            """,
+            (tuple(real.ids),),
+        )
+        for col_id, count in self.env.cr.fetchall():
+            counts[col_id] = count
+        return counts
+
     @api.depends("resource_ids")
     def _compute_resource_count(self):
+        counts = self._get_collection_resource_counts()
         for record in self:
-            record.resource_count = len(record.resource_ids)
+            record.resource_count = counts.get(record.id, 0)
 
-    @api.depends("chunk_ids")
+    @api.depends("resource_ids", "resource_ids.chunk_ids")
     def _compute_chunk_count(self):
+        counts = self._get_collection_chunk_counts()
         for record in self:
-            record.chunk_count = len(record.chunk_ids)
+            record.chunk_count = counts.get(record.id, 0)
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -545,6 +598,158 @@ class LLMKnowledgeCollection(models.Model):
                 },
             }
 
+    def _validate_embedding_batch(self, embeddings, expected_count):
+        """Validate provider embedding output before passing it to the vector store."""
+        self.ensure_one()
+        if embeddings is None:
+            raise UserError(
+                _("Embedding provider returned NULL instead of %d vectors.")
+                % expected_count
+            )
+        if isinstance(embeddings, np.ndarray):
+            if embeddings.ndim != 2:
+                raise UserError(
+                    _(
+                        "Embedding provider returned a %dD array; expected a 2D batch of %d vectors."
+                    )
+                    % (embeddings.ndim, expected_count)
+                )
+            embeddings = embeddings.tolist()
+        elif not isinstance(embeddings, (list, tuple)):
+            raise UserError(
+                _(
+                    "Embedding provider returned unsupported type %s instead of a list of vectors."
+                )
+                % type(embeddings).__name__
+            )
+
+        if len(embeddings) != expected_count:
+            raise UserError(
+                _(
+                    "Embedding provider returned %d vector(s) for %d chunk(s)."
+                )
+                % (len(embeddings), expected_count)
+            )
+
+        expected_dim = self.dimension if self.dimension and self.dimension > 0 else None
+        normalized = []
+        for idx, vector in enumerate(embeddings):
+            if vector is None or vector is False:
+                raise UserError(
+                    _("Embedding provider returned NULL/empty vector at batch index %d.")
+                    % idx
+                )
+            if isinstance(vector, np.ndarray):
+                if vector.ndim != 1 or vector.dtype == np.bool_:
+                    raise UserError(
+                        _(
+                            "Embedding provider returned invalid array shape/dtype at batch index %d."
+                        )
+                        % idx
+                    )
+                raw = vector.tolist()
+            elif isinstance(vector, (list, tuple)):
+                raw = vector
+            else:
+                raise UserError(
+                    _(
+                        "Embedding provider returned unsupported vector type %s at batch index %d."
+                    )
+                    % (type(vector).__name__, idx)
+                )
+
+            if not raw:
+                raise UserError(
+                    _("Embedding provider returned an empty vector at batch index %d.")
+                    % idx
+                )
+            if expected_dim is None:
+                expected_dim = len(raw)
+            elif len(raw) != expected_dim:
+                raise UserError(
+                    _(
+                        "Embedding vector dimension mismatch at batch index %d: expected %d, got %d."
+                    )
+                    % (idx, expected_dim, len(raw))
+                )
+
+            floats = []
+            for elem_idx, elem in enumerate(raw):
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(
+                    elem, (int, float, np.number)
+                ):
+                    raise UserError(
+                        _(
+                            "Embedding vector at batch index %d contains non-numeric element at position %d."
+                        )
+                        % (idx, elem_idx)
+                    )
+                fval = float(elem)
+                if not math.isfinite(fval):
+                    raise UserError(
+                        _(
+                            "Embedding vector at batch index %d contains non-finite value at position %d."
+                        )
+                        % (idx, elem_idx)
+                    )
+                floats.append(fval)
+            normalized.append(floats)
+
+        return normalized
+
+    def _validate_insert_vectors_result(self, insert_result, expected_ids):
+        """Enforce explicit success contract from vector store insert_vectors."""
+        self.ensure_one()
+        if insert_result is False:
+            raise UserError(
+                _("Vector store rejected or failed vector insertion for collection '%s'.")
+                % self.name
+            )
+        if isinstance(insert_result, (list, tuple, set)):
+            returned_ids = set(insert_result)
+            missing = [cid for cid in expected_ids if cid not in returned_ids]
+            if missing:
+                raise UserError(
+                    _(
+                        "Vector store confirmed %d of %d chunk(s) for collection '%s'."
+                    )
+                    % (len(expected_ids) - len(missing), len(expected_ids), self.name)
+                )
+            return True
+        if insert_result is True:
+            return True
+        if self.store_id and self.store_id.service == "pgvector":
+            raise UserError(
+                _(
+                    "PGVector store did not return an explicit success confirmation "
+                    "for collection '%s'."
+                )
+                % self.name
+            )
+        # Preserve backwards compatibility for external store adapters that return None on success.
+        return True
+
+    def _filter_ready_resource_ids(self, candidate_resource_ids):
+        """Return only resource IDs that have at least one chunk and satisfy store persistence checks.
+
+        Store-specific modules (such as llm_pgvector) extend this hook to verify
+        that every expected chunk has a valid persisted vector for all required
+        embedding models before transitioning a resource to 'ready'.
+        """
+        self.ensure_one()
+        if not candidate_resource_ids:
+            return set()
+        self.env["llm.knowledge.chunk"].flush_model(["resource_id"])
+        self.env.cr.execute(
+            """
+            SELECT DISTINCT resource_id
+            FROM llm_knowledge_chunk
+            WHERE resource_id IN %s
+            """,
+            (tuple(candidate_resource_ids),),
+        )
+        return {row[0] for row in self.env.cr.fetchall()}
+
     def embed_resources(self, specific_resource_ids=None, batch_size=50):
         """
         Embed all chunked resources using the collection's embedding model and store.
@@ -554,6 +759,11 @@ class LLMKnowledgeCollection(models.Model):
                                 If provided, only chunks from these resources will be processed.
             batch_size: Number of chunks to process in each batch
         """
+        aggregate_chunks = 0
+        aggregate_resources = 0
+        any_success = False
+        last_result = None
+
         for collection in self:
             if not collection.embedding_model_id:
                 collection._post_styled_message(
@@ -606,16 +816,16 @@ class LLMKnowledgeCollection(models.Model):
             # Process chunks in batches for efficiency
             total_chunks = len(chunks_to_process)
             processed_chunks_count = 0
-            # Track which resource IDs had chunks processed
-            successfully_processed_chunk_ids = (
-                set()
-            )  # Track successfully processed chunk IDs
+            successfully_processed_chunk_ids = set()
             if not total_chunks:
                 message = _("All chunks already have embeddings for the selected model")
                 collection._post_styled_message(message, message_type="info")
                 continue
             _logger.info(
-                f"Collection '{collection.name}': Starting embedding for {total_chunks} chunks from {len(resource_target_chunks)} resources."
+                "Collection '%s': Starting embedding for %d chunks from %d resources.",
+                collection.name,
+                total_chunks,
+                len(resource_target_chunks),
             )
 
             # Process in batches
@@ -624,7 +834,11 @@ class LLMKnowledgeCollection(models.Model):
                 batch_start_index = i
                 batch_end_index = i + len(batch) - 1
                 _logger.info(
-                    f"Processing batch {batch_num + 1}/{ (total_chunks + batch_size - 1)//batch_size } (chunks {batch_start_index}-{batch_end_index})..."
+                    "Processing batch %d/%d (chunks %d-%d)...",
+                    batch_num + 1,
+                    (total_chunks + batch_size - 1) // batch_size,
+                    batch_start_index,
+                    batch_end_index,
                 )
 
                 # Prepare chunked data for the store
@@ -650,26 +864,40 @@ class LLMKnowledgeCollection(models.Model):
                     resource_ids_in_batch.add(chunk.resource_id.id)
 
                 try:
-                    # Generate embeddings using the collection's embedding model
-                    embeddings = collection.embedding_model_id.embedding(texts)
-                    # Insert vectors into the store
-                    collection.insert_vectors(
-                        vectors=embeddings,
-                        metadata=metadata_list,
-                        ids=chunk_ids_in_batch,
+                    # Generate and validate embeddings before touching the store
+                    raw_embeddings = collection.embedding_model_id.embedding(texts)
+                    embeddings = collection._validate_embedding_batch(
+                        raw_embeddings, len(chunk_ids_in_batch)
                     )
+                    # Insert vectors atomically within a savepoint and verify explicit success
+                    with self.env.cr.savepoint():
+                        insert_result = collection.insert_vectors(
+                            vectors=embeddings,
+                            metadata=metadata_list,
+                            ids=chunk_ids_in_batch,
+                        )
+                        collection._validate_insert_vectors_result(
+                            insert_result, chunk_ids_in_batch
+                        )
 
                     # Mark chunks in this batch as successfully processed
                     successfully_processed_chunk_ids.update(chunk_ids_in_batch)
                     processed_chunks_count += len(batch)
 
                     _logger.info(
-                        f"Batch {batch_num + 1} successful. Committing transaction."
+                        "Batch %d successful. Committing transaction.",
+                        batch_num + 1,
                     )
-                    # Commit transaction after each successful batch
-                    self.env.cr.commit()
+                    # Commit transaction after each successful batch (skipped in test mode / TestCursor)
+                    if (
+                        not getattr(threading.current_thread(), "testing", False)
+                        and not self.env.registry.in_test_mode()
+                        and not isinstance(self.env.cr, TestCursor)
+                        and getattr(self.env.cr.commit, "__name__", None) != "forbidden"
+                    ):
+                        self.env.cr.commit()
                 except Exception as e:
-                    # Format resource IDs for the message
+                    # Format resource IDs for the message (never include vector contents)
                     resource_ids_str = ", ".join(
                         map(str, sorted(list(resource_ids_in_batch)))
                     )
@@ -684,21 +912,35 @@ class LLMKnowledgeCollection(models.Model):
                     )
                     _logger.error(error_msg)
                     collection._post_styled_message(error_msg, message_type="error")
-                    # Post messages to individual resources
-                    # Batch read all resources at once
                     self._post_resources_error(resource_ids_in_batch, str(e), batch_num)
                     # Continue with the next batch
 
-            # Update resource states to ready - only update resources that had chunks processed
-            # Determine which resources are fully processed
-            fully_processed_resource_ids = set()
-            for res_id, target_chunks in resource_target_chunks.items():
-                if target_chunks.issubset(successfully_processed_chunk_ids):
-                    fully_processed_resource_ids.add(res_id)
+            # Determine which resources are fully processed AND verified in the store
+            candidate_ready_resource_ids = {
+                res_id
+                for res_id, target_chunks in resource_target_chunks.items()
+                if target_chunks and target_chunks.issubset(successfully_processed_chunk_ids)
+            }
+            fully_processed_resource_ids = collection._filter_ready_resource_ids(
+                candidate_ready_resource_ids
+            )
 
-            return collection._finalize_embedding(
+            last_result = collection._finalize_embedding(
                 fully_processed_resource_ids, processed_chunks_count
             )
+            if last_result:
+                aggregate_chunks += last_result.get("processed_chunks", 0)
+                aggregate_resources += last_result.get("processed_resources", 0)
+                if last_result.get("success"):
+                    any_success = True
+
+        if len(self) == 1:
+            return last_result
+        return {
+            "success": any_success,
+            "processed_chunks": aggregate_chunks,
+            "processed_resources": aggregate_resources,
+        }
 
     def _post_resources_error(self, resource_ids, error_msg, batch_num):
         resources = self.env["llm.resource"].browse(list(resource_ids))
@@ -715,13 +957,21 @@ class LLMKnowledgeCollection(models.Model):
         # Update states only for fully processed resources
         if fully_processed_resource_ids:
             _logger.info(
-                f"Updating state to 'ready' for {len(fully_processed_resource_ids)} fully processed resources."
+                "Updating state to 'ready' for %d fully processed resources.",
+                len(fully_processed_resource_ids),
             )
             self.env["llm.resource"].browse(list(fully_processed_resource_ids)).write(
                 {"state": "ready"}
             )
-            # Final commit after state updates
-            self.env.cr.commit()
+            self.refresh_stats()
+            # Final commit after state updates (skipped in test mode / TestCursor)
+            if (
+                not getattr(threading.current_thread(), "testing", False)
+                and not self.env.registry.in_test_mode()
+                and not isinstance(self.env.cr, TestCursor)
+                and getattr(self.env.cr.commit, "__name__", None) != "forbidden"
+            ):
+                self.env.cr.commit()
 
             # Prepare message with resource details for clarity
             doc_count = len(fully_processed_resource_ids)
@@ -737,11 +987,11 @@ class LLMKnowledgeCollection(models.Model):
                 "processed_resources": doc_count,
             }
         else:
-            # Check if any chunks were processed at all, even if no resource was fully completed
             if processed_chunks_count > 0:
+                self.refresh_stats()
                 message = (
                     _(
-                        "Processed %d chunks, but no resources were fully completed due to errors in some batches."
+                        "Processed %d chunks, but no resources were fully completed due to errors or pending models in other collections."
                     )
                     % processed_chunks_count
                 )
@@ -750,7 +1000,7 @@ class LLMKnowledgeCollection(models.Model):
                     "No chunks were successfully embedded. Check logs for errors."
                 )
 
-            _logger.warning(f"Collection '{self.name}': {message}")
+            _logger.warning("Collection '%s': %s", self.name, message)
             self._post_styled_message(message, message_type="warning")
 
             return {
