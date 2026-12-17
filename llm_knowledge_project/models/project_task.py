@@ -27,6 +27,42 @@ class ProjectTask(models.Model):
         self.ensure_one()
         return resource.security_scope == "default"
 
+    @api.model
+    def llm_knowledge_search_config(self, security_scope="default"):
+        """Declare lexical search fields and safe metadata domain schema for project tasks."""
+        return {
+            "title_fields": ["name"],
+            "body_fields": ["description"],
+            "domain_schema": {
+                "project_id": {
+                    "field": "project_id",
+                    "type": "m2o",
+                    "operators": {"=", "!=", "in", "not in"},
+                },
+                "stage_id": {
+                    "field": "stage_id",
+                    "type": "m2o",
+                    "operators": {"=", "!=", "in", "not in"},
+                },
+                "tag_ids": {
+                    "field": "tag_ids",
+                    "type": "m2m",
+                    "operators": {"=", "!=", "in", "not in"},
+                },
+                "priority": {
+                    "field": "priority",
+                    "type": "selection",
+                    "operators": {"=", "!=", "in", "not in"},
+                    "selection": {"0", "1"},
+                },
+                "active": {
+                    "field": "active",
+                    "type": "bool",
+                    "operators": {"=", "!="},
+                },
+            },
+        }
+
     def llm_get_fields(self, record=None):
         self.ensure_one()
         parts = [f"Task: {self.name}"]
