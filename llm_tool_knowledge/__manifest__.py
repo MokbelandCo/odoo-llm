@@ -1,6 +1,6 @@
 {
     "name": "LLM Tool RAG",
-    "version": "17.0.1.2.0",
+    "version": "17.0.1.3.0",
     "category": "Productivity/Tools",
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",

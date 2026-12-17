@@ -1,7 +1,7 @@
 {
     "name": "LLM Knowledge Project",
     "summary": "Secured semantic indexing for standard Odoo projects and tasks",
-    "version": "17.0.1.0.0",
+    "version": "17.0.1.1.0",
     "category": "Services/Project",
     "author": "Mokbel and Co.",
     "website": "https://github.com/MokbelandCo/odoo-llm",

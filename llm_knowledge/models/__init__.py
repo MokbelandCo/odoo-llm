@@ -1,3 +1,4 @@
+from . import base_access
 from . import mail_thread
 from . import llm_resource
 from . import llm_resource_retriever
@@ -8,3 +9,4 @@ from . import llm_resource_chunker
 from . import llm_knowledge_chunk
 from . import llm_knowledge_collection
 from . import llm_knowledge_domain
+from . import llm_knowledge_search_service

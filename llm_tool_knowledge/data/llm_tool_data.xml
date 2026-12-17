@@ -5,7 +5,7 @@
         <field name="name">knowledge_retriever</field>
         <field
       name="description"
-    >Retrieves relevant knowledge from document database using semantic search. Use this tool when you need specific information from the knowledge base to answer questions accurately. Supports both pure semantic and hybrid search methods, with configurable relevance thresholds.</field>
+    >Retrieve relevant knowledge from a collection using keyword (lexical), semantic (vector), or combined hybrid search with optional validated metadata domain filters. Use keywords for exact product names, codes, titles, or identifiers; use query for conceptual natural-language questions; supply both for hybrid retrieval.</field>
         <field name="implementation">knowledge_retriever</field>
         <field name="active" eval="True" />
         <field name="default" eval="False" />
