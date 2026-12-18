@@ -3,6 +3,7 @@ import uuid
 
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
+from odoo.http import request
 
 _logger = logging.getLogger(__name__)
 
@@ -146,6 +147,26 @@ class LLMMCPSession(models.Model):
         session = self.create(session_vals)
 
         return session
+
+    def _bind_request_identity(self):
+        """Bind the authenticated request identity to the session if not yet bound."""
+        self.ensure_one()
+        current_user = request.env.user
+        if not self.user_id and current_user and not current_user._is_public():
+            self.user_id = current_user.id
+
+    def _is_request_authorized(self):
+        """Return True when the current HTTP request is allowed to use this session."""
+        self.ensure_one()
+        if self.user_id:
+            current_user = request.env.user
+            if not self.user_id.active or (
+                current_user
+                and not current_user._is_public()
+                and self.user_id != current_user
+            ):
+                return False
+        return True
 
     def record_request(
         self,

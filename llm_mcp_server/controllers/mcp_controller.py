@@ -189,6 +189,8 @@ class MCPController(http.Controller):
                     server_config=config,
                 )
             )
+            if authenticated_user_id:
+                session._bind_request_identity()
 
             # Store client information in session
             if params.get("clientInfo"):
@@ -253,8 +255,17 @@ class MCPController(http.Controller):
 
     def _mcp_tools_list(self, params, request_id):
         """Handle tools/list method"""
+        session_id = request.httprequest.headers.get(MCP_SESSION_ID_HEADER)
         self._record_current_session_request("tools/list", request_id)
         config = self._get_request_config()
+        if session_id and request.env.user and not request.env.user._is_public():
+            session = (
+                request.env["llm.mcp.session"]
+                .sudo()
+                .get_session(session_id, server_config=config)
+            )
+            if session:
+                session._bind_request_identity()
         exec_ctx = config._get_mcp_execution_context()
         return (
             request.env["llm.tool"]
@@ -265,21 +276,20 @@ class MCPController(http.Controller):
     def _mcp_tools_call(self, params, request_id):
         """Handle tools/call method"""
         # Get session ID from headers if available
-        session_id = request.httprequest.headers.get("mcp-session-id")
+        session_id = request.httprequest.headers.get(MCP_SESSION_ID_HEADER)
         self._record_current_session_request("tools/call", request_id)
 
-        # Update session user_id if we have a session and authenticated user
+        # Bind authenticated request identity if we have a session and authenticated user
+        config = self._get_request_config()
         if session_id and request.env.user and not request.env.user._is_public():
-            config = self._get_request_config()
             session = (
                 request.env["llm.mcp.session"]
                 .sudo()
                 .get_session(session_id, server_config=config)
             )
-            if session and not session.user_id:
-                session.user_id = request.env.user.id
+            if session:
+                session._bind_request_identity()
 
-        config = self._get_request_config()
         exec_ctx = config._get_mcp_execution_context()
         return (
             request.env["llm.tool"]
