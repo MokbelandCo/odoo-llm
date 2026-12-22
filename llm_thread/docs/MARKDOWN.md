@@ -87,7 +87,9 @@ for plain text instead.
 top-level blocks of the new HTML with those on the page and replaces only the
 ones that changed, so finished tables, formulas and diagrams are not drawn again.
 The block still being written is enhanced after 150 ms without a change. On the
-server, updates of long answers are spaced by the time one rendering takes.
+server, updates of long answers are spaced by the time one rendering takes. The
+browser shows at most one chunk every 80 ms, always the newest, and applies the
+final message at once.
 
 KaTeX and highlight.js are packaged in `static/lib/` and loaded on first use
 (`llm_thread.assets_math`, `llm_thread.assets_highlight`).

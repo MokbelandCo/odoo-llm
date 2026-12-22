@@ -1,9 +1,12 @@
 /** @odoo-module **/
 
+import { browser } from "@web/core/browser/browser";
 import { _t } from "@web/core/l10n/translation";
 import { Deferred } from "@web/core/utils/concurrency";
 import { reactive } from "@odoo/owl";
 import { registry } from "@web/core/registry";
+
+const CHUNK_INTERVAL = 80;
 
 /**
  * LLM Store Service - Integrates with existing mail.store
@@ -42,6 +45,8 @@ export const llmStoreService = {
       llmTools: new Map(),
       // Set<threadId> currently streaming
       streamingThreads: new Set(),
+      // Map<threadId, { timer, message }>: last chunk shown, newest chunk waiting
+      _chunkWindows: new Map(),
       // Map<threadId, EventSource>
       eventSources: new Map(),
       // Resolves when LLM data is loaded
@@ -368,6 +373,7 @@ export const llmStoreService = {
       },
 
       stopStreaming(threadId) {
+        this._flushStreamedChunk(threadId);
         const eventSource = this.eventSources.get(threadId);
         if (eventSource) {
           if (typeof eventSource._llmSettlePost === "function") {
@@ -397,7 +403,57 @@ export const llmStoreService = {
         }
       },
 
+      _applyStreamedMessage(threadId, message) {
+        let updatedMessage = null;
+        try {
+          updatedMessage = this.insertMailMessage(message);
+        } catch (error) {
+          console.error("Error updating streamed message:", error);
+          this._reconcileThreadMessages(threadId);
+        }
+        this._attachMessageToThread(threadId, updatedMessage);
+      },
+
+      // Every chunk carries the whole message and re-renders the conversation,
+      // so only the newest chunk of each interval is shown.
+      _queueStreamedChunk(threadId, message) {
+        const open = this._chunkWindows.get(threadId);
+        if (open) {
+          if (open.message && open.message.id !== message.id) {
+            this._applyStreamedMessage(threadId, open.message);
+          }
+          open.message = message;
+          return;
+        }
+        const chunkWindow = { message: null };
+        chunkWindow.timer = browser.setTimeout(() => {
+          this._chunkWindows.delete(threadId);
+          if (chunkWindow.message) {
+            this._queueStreamedChunk(threadId, chunkWindow.message);
+          }
+        }, CHUNK_INTERVAL);
+        this._chunkWindows.set(threadId, chunkWindow);
+        this._applyStreamedMessage(threadId, message);
+      },
+
+      _flushStreamedChunk(threadId) {
+        const open = this._chunkWindows.get(threadId);
+        if (!open) {
+          return;
+        }
+        browser.clearTimeout(open.timer);
+        this._chunkWindows.delete(threadId);
+        if (open.message) {
+          this._applyStreamedMessage(threadId, open.message);
+        }
+      },
+
       handleStreamMessage(threadId, data) {
+        if (data.type === "message_chunk") {
+          this._queueStreamedChunk(threadId, data.message);
+          return;
+        }
+        this._flushStreamedChunk(threadId);
         switch (data.type) {
           case "message_create": {
             let createdMessage = null;
@@ -414,18 +470,9 @@ export const llmStoreService = {
             break;
           }
 
-          case "message_chunk":
-          case "message_update": {
-            let updatedMessage = null;
-            try {
-              updatedMessage = this.insertMailMessage(data.message);
-            } catch (error) {
-              console.error("Error updating streamed message:", error);
-              this._reconcileThreadMessages(threadId);
-            }
-            this._attachMessageToThread(threadId, updatedMessage);
+          case "message_update":
+            this._applyStreamedMessage(threadId, data.message);
             break;
-          }
 
           case "error":
             console.error("Stream error:", data.error);
@@ -801,6 +848,8 @@ export const llmStoreService = {
 
       // Cleanup
       destroy() {
+        this._chunkWindows.forEach(({ timer }) => browser.clearTimeout(timer));
+        this._chunkWindows.clear();
         // Close all event sources
         this.eventSources.forEach((eventSource) => eventSource.close());
         this.eventSources.clear();
