@@ -32,12 +32,12 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.18.0",  # Last updated: rename_current_thread accepts title or name
+    "version": "17.0.1.19.0",  # Last updated: mh-1995
     "depends": ["base", "mail", "web", "llm", "llm_tool"],
     "pre_init_hook": "pre_init_hook",
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
-    "external_dependencies": {"python": ["emoji", "markdown2"]},
+    "external_dependencies": {"python": ["emoji", "markdown-it-py", "mdit-py-plugins"]},
     "data": [
         "security/llm_thread_security.xml",
         "security/ir.model.access.csv",
@@ -82,6 +82,13 @@ Contact: support@apexive.com
             "llm_thread/static/src/components/llm_voice_composer/llm_voice_composer.js",
             "llm_thread/static/src/components/llm_voice_composer/llm_voice_composer.xml",
             "llm_thread/static/src/components/llm_voice_composer/llm_voice_composer.scss",
+            # Assistant message formatting (docs/MARKDOWN.md)
+            "llm_thread/static/src/markdown/markdown_copy.js",
+            "llm_thread/static/src/markdown/markdown_blocks.js",
+            "llm_thread/static/src/markdown/markdown_body.js",
+            "llm_thread/static/src/markdown/markdown_body.xml",
+            "llm_thread/static/src/markdown/message_copy_actions.js",
+            "llm_thread/static/src/markdown/markdown.scss",
             # Patches - Safe extensions of mail components with conditional LLM logic
             "llm_thread/static/src/patches/composer_patch.js",
             "llm_thread/static/src/patches/composer_patch.xml",
@@ -102,6 +109,20 @@ Contact: support@apexive.com
             # Client Actions - Following Odoo 17.0 patterns
             "llm_thread/static/src/client_actions/llm_chat_client_action.js",
             "llm_thread/static/src/client_actions/open_chatter_action.js",
+        ],
+        "web.assets_web_dark": [
+            "llm_thread/static/src/markdown/markdown.dark.scss",
+        ],
+        # Loaded on demand by static/src/markdown/markdown_blocks.js
+        "llm_thread.assets_math": [
+            "llm_thread/static/lib/katex/katex.min.css",
+            "llm_thread/static/lib/katex/katex.min.js",
+        ],
+        "llm_thread.assets_highlight": [
+            "llm_thread/static/lib/highlightjs/highlight.min.js",
+        ],
+        "web.qunit_suite_tests": [
+            "llm_thread/static/tests/*.test.js",
         ],
         "web.assets_tests": [
             "llm_thread/static/tests/tours/**/*",

@@ -46,7 +46,7 @@ LLM Thread brings conversational AI directly into Odoo. It provides the chat UI 
 - **Python**: 3.10+
 - **Odoo**: 18.0
 - **Dependencies**: `llm`, `llm_tool`, `mail`, `web`
-- **Python Packages**: `emoji`, `markdown2`
+- **Python Packages**: `emoji`, `markdown-it-py`, `mdit-py-plugins`
 
 ## Quick Start
 
@@ -212,7 +212,7 @@ thread.message_post(
     author_id=env.user.partner_id.id,
 )
 
-# Post assistant message (markdown auto-converted to HTML)
+# Post assistant message (Markdown, see docs/MARKDOWN.md)
 thread.message_post(
     body="**Hello!** How can I help you today?",
     llm_role="assistant",

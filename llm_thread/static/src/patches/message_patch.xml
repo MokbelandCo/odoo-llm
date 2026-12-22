@@ -21,6 +21,15 @@
             <attribute name="t-if">!isCompactToolOnlyMessage</attribute>
         </xpath>
 
+        <!-- Formatted assistant answers -->
+        <xpath expr="//t[@t-elif='message.body']" position="before">
+            <t t-elif="isLLMAssistantText">
+                <LLMMarkdownBody
+                    body="props.messageSearch?.highlight(message.body) ?? message.body"
+                />
+            </t>
+        </xpath>
+
         <!-- Add LLM-specific compact tool rows inside the message content -->
         <xpath
             expr="//div[hasclass('o-mail-Message-content')]"
