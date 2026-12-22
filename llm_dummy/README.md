@@ -11,3 +11,6 @@ The `llm_dummy_find_contact` tool (`llm.dummy.tools`) returns a record
 reference. Add it to a thread and send `record link for <name>` to get a reply
 with a record link (`record link without link for <name>` replies without the
 token, leaving only the tool card fallback link).
+
+Send `formatting showcase` to get an answer with every format the chat supports
+(`showcase.py`, `llm_thread/docs/MARKDOWN.md`).
