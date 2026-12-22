@@ -32,8 +32,8 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.19.0",  # Last updated: mh-1995
-    "depends": ["base", "mail", "web", "llm", "llm_tool"],
+    "version": "17.0.1.20.0",  # Last updated: mh-1995
+    "depends": ["base", "mail", "web", "llm", "llm_tool", "mh_web_mermaid"],
     "pre_init_hook": "pre_init_hook",
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
@@ -109,6 +109,7 @@ Contact: support@apexive.com
             # Client Actions - Following Odoo 17.0 patterns
             "llm_thread/static/src/client_actions/llm_chat_client_action.js",
             "llm_thread/static/src/client_actions/open_chatter_action.js",
+            "llm_thread/static/src/markdown/mermaid_renderer.js",
         ],
         "web.assets_web_dark": [
             "llm_thread/static/src/markdown/markdown.dark.scss",
