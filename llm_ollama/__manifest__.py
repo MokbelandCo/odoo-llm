@@ -8,7 +8,7 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.2.0",
+    "version": "17.0.1.3.0",  # Last updated: mh-1995
     "depends": ["llm", "llm_tool"],
     "external_dependencies": {
         "python": ["ollama"],

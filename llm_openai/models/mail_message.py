@@ -19,9 +19,7 @@ class MailMessage(models.Model):
             is_audio_model: Whether the model supports audio (gpt-4o-audio-preview)
         """
         self.ensure_one()
-        body = self.body
-        if body:
-            body = tools.html2plaintext(body)
+        body = self._llm_context_text()
 
         if self.is_llm_user_message()[self]:
             texts = self._get_text_attachments()
@@ -212,6 +210,10 @@ class MailMessage(models.Model):
         if not state:
             return None
         stored_text = state.get("text") or ""
+        source = self._llm_markdown_source()
+        if source:
+            matches = source.strip() == stored_text.strip()
+            return dict(state, text_matches_body=matches)
         current = tools.html2plaintext(self.body or "").strip()
         if "llm.thread" in self.env:
             rendered = self.env["llm.thread"]._process_llm_body(stored_text) if stored_text else ""

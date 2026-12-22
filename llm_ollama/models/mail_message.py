@@ -1,7 +1,7 @@
 import json
 import logging
 
-from odoo import models, tools
+from odoo import models
 
 from ..utils.ollama_tool_call_id_utils import OllamaToolCallIdUtils
 
@@ -14,9 +14,7 @@ class MailMessage(models.Model):
     def ollama_format_message(self):
         """Provider-specific formatting for Ollama."""
         self.ensure_one()
-        body = self.body
-        if body:
-            body = tools.html2plaintext(body)
+        body = self._llm_context_text()
 
         if self.is_llm_user_message():
             formatted_message = {"role": "user"}
@@ -26,9 +24,8 @@ class MailMessage(models.Model):
 
         elif self.is_llm_assistant_message():
             formatted_message = {"role": "assistant"}
-            content = tools.html2plaintext(self.body) if self.body else ""
-            if content:
-                formatted_message["content"] = content
+            if body:
+                formatted_message["content"] = body
 
             # Add tool calls if present in body_json
             tool_calls = self.get_tool_calls()

@@ -18,7 +18,7 @@
     ],
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.6.0",  # Last updated: mh-1804 HEIC and multimodal tool media
+    "version": "17.0.1.7.0",  # Last updated: mh-1995
     "depends": ["llm", "llm_tool"],
     "external_dependencies": {
         "python": ["anthropic"],
