@@ -5,6 +5,7 @@ import { _t } from "@web/core/l10n/translation";
 import { Deferred } from "@web/core/utils/concurrency";
 import { reactive } from "@odoo/owl";
 import { registry } from "@web/core/registry";
+import { escape } from "@web/core/utils/strings";
 
 const CHUNK_INTERVAL = 80;
 
@@ -18,6 +19,7 @@ export const llmStoreService = {
     "bus_service",
     "mail.store",
     "mail.thread",
+    "mail.message",
     "mail.messaging",
     "notification",
     "company",
@@ -30,6 +32,7 @@ export const llmStoreService = {
       bus_service,
       "mail.store": mailStore,
       "mail.thread": threadService,
+      "mail.message": messageService,
       "mail.messaging": messaging,
       notification,
       company,
@@ -47,6 +50,8 @@ export const llmStoreService = {
       streamingThreads: new Set(),
       // Map<threadId, { timer, message }>: last chunk shown, newest chunk waiting
       _chunkWindows: new Map(),
+      // Map<threadId, Message>: sent text shown before the server confirms it
+      _pendingUserMessages: new Map(),
       // Map<threadId, EventSource>
       eventSources: new Map(),
       // Resolves when LLM data is loaded
@@ -218,6 +223,73 @@ export const llmStoreService = {
           console.warn(`Thread ${threadId} not found in mailStore:`, error);
         }
         return thread || null;
+      },
+
+      /**
+       * Show a message at once. The confirmation travels on the answer stream,
+       * which a proxy may hold back until the model has finished.
+       */
+      showPendingUserMessage(threadId, content, attachments = [], values = {}) {
+        this.removePendingUserMessage(threadId);
+        const thread = mailStore.Thread.get({ model: "llm.thread", id: threadId });
+        if (!thread) {
+          return;
+        }
+        const message = mailStore.Message.insert(
+          {
+            id: messageService.getNextTemporaryId(),
+            attachments,
+            author: mailStore.self,
+            body: escape(content).replace(/\n/g, "<br>"),
+            llm_role: "user",
+            model: "llm.thread",
+            res_id: threadId,
+            ...values,
+          },
+          { html: true }
+        );
+        this._pendingUserMessages.set(threadId, message);
+        thread.messages.push(message);
+      },
+
+      removePendingUserMessage(threadId) {
+        const message = this._pendingUserMessages.get(threadId);
+        this._pendingUserMessages.delete(threadId);
+        if (message) {
+          // Deleting the record would empty it while its component can still render.
+          mailStore.Thread.get({ model: "llm.thread", id: threadId })?.messages.delete(message);
+        }
+      },
+
+      /** The saved copy can also arrive by a refetch, before the confirmation. */
+      replacePendingBySavedMessage(thread) {
+        const pending = this._pendingUserMessages.get(thread.id);
+        const isSaved =
+          pending &&
+          thread.messages.some(
+            (message) =>
+              Number.isInteger(message.id) &&
+              message.id > pending.id &&
+              message.llm_role === "user" &&
+              message.author?.id === pending.author?.id
+          );
+        if (isSaved) {
+          this.removePendingUserMessage(thread.id);
+          this.eventSources.get(thread.id)?._llmSettlePost?.({ posted: true });
+          this._settleUserPostAck(thread.id, { posted: true });
+        }
+      },
+
+      /** After a stop or a lost connection only the server knows if it was saved. */
+      async isPendingUserMessageSaved(threadId) {
+        const thread = mailStore.Thread.get({ model: "llm.thread", id: threadId });
+        if (!thread || !this._pendingUserMessages.has(threadId)) {
+          return false;
+        }
+        const { hasLoadingFailed } = thread;
+        await threadService.fetchNewMessages(thread);
+        thread.hasLoadingFailed = hasLoadingFailed;
+        return !this._pendingUserMessages.has(threadId);
       },
 
       _settleUserPostAck(threadId, result) {
@@ -456,6 +528,10 @@ export const llmStoreService = {
         this._flushStreamedChunk(threadId);
         switch (data.type) {
           case "message_create": {
+            // Voice transcripts also arrive here, without a running stream.
+            if (data.message?.llm_role === "user" && this.streamingThreads.has(threadId)) {
+              this.removePendingUserMessage(threadId);
+            }
             let createdMessage = null;
             try {
               createdMessage = this.insertMailMessage(data.message);

@@ -22,6 +22,7 @@ QUnit.module("llm_thread > Streamed chunks", {
         bus_service: { subscribe() {}, start() {} },
         "mail.store": { Thread: { get: () => undefined } },
         "mail.thread": {},
+        "mail.message": {},
         "mail.messaging": { isReady: new Promise(() => {}) },
         notification: { add() {} },
         company: {},
