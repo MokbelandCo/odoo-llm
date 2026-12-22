@@ -662,7 +662,11 @@ class LLMProvider(models.Model):
             )
 
             # Update message with final markdown content
-            message.write({"body": markdown_content})
+            message.write(
+                job_record.thread_id._llm_body_values(
+                    markdown_content, message.body_json
+                )
+            )
 
             # Update job record
             job_record.write(

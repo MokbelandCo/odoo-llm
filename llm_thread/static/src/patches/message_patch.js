@@ -1,5 +1,6 @@
 /** @odoo-module **/
 
+import { LLMMarkdownBody } from "../markdown/markdown_body";
 import { LLMToolMessage } from "../components/llm_tool_message/llm_tool_message";
 import { Message } from "@mail/core/common/message";
 import { Message as MessageModel } from "@mail/core/common/message_model";
@@ -12,10 +13,10 @@ import { patch } from "@web/core/utils/patch";
 
 /**
  * PATCH 1: Message Component Static Properties
- * Adds LLMToolMessage to the available components registry
+ * Adds the LLM components to the available components registry
  */
 patch(Message, {
-  components: { ...Message.components, LLMToolMessage },
+  components: { ...Message.components, LLMMarkdownBody, LLMToolMessage },
 });
 
 /**
@@ -43,6 +44,15 @@ patch(Message.prototype, {
    */
   get isToolMessage() {
     return this.isLLMMessage && this.llmRole === "tool";
+  },
+
+  /**
+   * Assistant text, shown by LLMMarkdownBody instead of the plain body.
+   */
+  get isLLMAssistantText() {
+    return (
+      this.isLLMMessage && this.llmRole === "assistant" && Boolean(this.props.message?.body)
+    );
   },
 
   /**

@@ -3,9 +3,10 @@ import logging
 import re
 
 from odoo import api, models
-from odoo.tools import html2plaintext
 
 from odoo.addons.llm_thread.models.llm_provider import RECORD_LINK_INSTRUCTION
+
+from ..showcase import SHOWCASE_MARKDOWN, SHOWCASE_REQUEST
 
 _logger = logging.getLogger(__name__)
 
@@ -60,6 +61,8 @@ class LLMProvider(models.Model):
         reply = _DUMMY_REPLY
         if last_text:
             reply = f"Dummy reply: {last_text}"
+        if last_text.lower() == SHOWCASE_REQUEST:
+            reply = SHOWCASE_MARKDOWN
         if last_message.llm_role == "tool":
             reply = self._dummy_record_link_reply(messages, prepend_messages)
         elif tools and _DEMO_TOOL in tools.mapped("name"):
@@ -118,7 +121,4 @@ class LLMProvider(models.Model):
 
     @staticmethod
     def _dummy_message_text(message):
-        body = getattr(message, "body", "") or ""
-        if not isinstance(body, str):
-            body = str(body)
-        return html2plaintext(body).strip()
+        return message._llm_context_text().strip() if message else ""

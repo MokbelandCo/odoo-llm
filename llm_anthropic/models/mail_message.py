@@ -1,7 +1,7 @@
 import json
 import logging
 
-from odoo import models, tools
+from odoo import models
 
 _logger = logging.getLogger(__name__)
 
@@ -18,9 +18,7 @@ class MailMessage(models.Model):
         - Content can be string or list of content blocks
         """
         self.ensure_one()
-        body = self.body
-        if body:
-            body = tools.html2plaintext(body)
+        body = self._llm_context_text()
 
         if self.is_llm_user_message()[self]:
             texts = self._get_text_attachments()

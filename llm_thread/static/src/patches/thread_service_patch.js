@@ -12,6 +12,13 @@ import { patch } from "@web/core/utils/patch";
  * mail.thread).
  */
 patch(ThreadService.prototype, {
+  async fetchNewMessages(thread) {
+    await super.fetchNewMessages(...arguments);
+    if (thread.model === "llm.thread") {
+      this.env.services["llm.store"].replacePendingBySavedMessage(thread);
+    }
+  },
+
   getFetchRoute(thread) {
     if (thread?.model === "llm.thread") {
       return "/mail/thread/messages";

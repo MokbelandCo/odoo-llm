@@ -95,6 +95,11 @@ patch(Composer.prototype, {
     return false;
   },
 
+  /** The server flags conversation messages as notes; it decides their look. */
+  get isLLMUserMessageNote() {
+    return true;
+  },
+
   getLLMSendOptions() {
     return {};
   },
@@ -113,9 +118,20 @@ patch(Composer.prototype, {
         return;
       }
 
-      const threadId = this.props.composer.thread.id;
+      const composer = this.props.composer;
+      const threadId = composer.thread.id;
       const sendOptions = this.getLLMSendOptions();
       this.llmVoiceState.sending = true;
+      this.llmStore.showPendingUserMessage(threadId, content, attachments, {
+        is_note: this.isLLMUserMessageNote,
+      });
+      composer.textInputContent = "";
+      // Owl skips the update when typing and Enter fall in the same frame.
+      if (this.ref.el) {
+        this.ref.el.value = "";
+      }
+      composer.attachments.splice(0, composer.attachments.length);
+      let posted = false;
       try {
         const result = await this.llmStore.sendLLMMessage(
           threadId,
@@ -123,26 +139,22 @@ patch(Composer.prototype, {
           attachmentIds,
           sendOptions
         );
-        if (!result?.posted) {
-          return;
-        }
-        // Only clear sent draft items after server acknowledgement of the user message.
-        if (this.props.composer?.thread?.id === threadId) {
-          if ((this.props.composer.textInputContent || "") === rawText) {
-            this.props.composer.textInputContent = "";
-          }
-          if (this.props.composer.attachments && attachmentIds.length > 0) {
-            const sentSet = new Set(attachmentIds);
-            for (let i = this.props.composer.attachments.length - 1; i >= 0; i--) {
-              if (sentSet.has(this.props.composer.attachments[i]?.id)) {
-                this.props.composer.attachments.splice(i, 1);
-              }
-            }
-          }
-          this.llmVoiceControl.resetAfterSend?.(attachmentIds);
-        }
+        posted =
+          result?.posted || (await this.llmStore.isPendingUserMessageSaved(threadId));
       } finally {
         this.llmVoiceState.sending = false;
+        if (posted) {
+          if (this.props.composer?.thread?.id === threadId) {
+            this.llmVoiceControl.resetAfterSend?.(attachmentIds);
+          }
+        } else {
+          // Give the text back, before anything typed in the meantime.
+          this.llmStore.removePendingUserMessage(threadId);
+          composer.textInputContent = [rawText, composer.textInputContent]
+            .filter(Boolean)
+            .join("\n");
+          composer.attachments.unshift(...attachments);
+        }
       }
       return;
     }

@@ -4,9 +4,7 @@ import json
 import logging
 import re
 
-import emoji
-import markdown2
-from markupsafe import Markup
+from markupsafe import Markup, escape
 from psycopg2 import OperationalError
 
 from odoo import _, api, fields, models
@@ -20,6 +18,7 @@ from odoo.addons.llm.models.llm_transcription import LLMTranscriptionError
 from odoo.addons.llm.models.mail_message import (
     AUDIO_MIMETYPES,
     IMAGE_MIMETYPES,
+    MARKDOWN_SOURCE_KEY,
     PDF_MIMETYPES,
     SUPPORTED_IMAGE_MIMETYPES,
     TEXT_MIMETYPES,
@@ -27,6 +26,8 @@ from odoo.addons.llm.models.mail_message import (
 from odoo.tools import html2plaintext
 
 from odoo.addons.llm_tool.decorators import llm_tool
+
+from ..markdown_render import StreamThrottle, markdown_to_html, stabilize_partial
 
 _logger = logging.getLogger(__name__)
 
@@ -457,7 +458,9 @@ class LLMThread(models.Model):
         # Convert markdown to HTML if needed (only for assistant messages)
         # User messages should be plain text, tool messages use body_json
         if kwargs.get("body") and llm_role == "assistant":
-            kwargs["body"] = self._process_llm_body(kwargs["body"])
+            values = self._llm_body_values(kwargs["body"], body_json)
+            kwargs["body"] = values["body"]
+            body_json = values["body_json"]
 
         # Create the message using standard mail.thread flow (without body_json)
         message = super().message_post(message_type=message_type, **kwargs)
@@ -495,7 +498,40 @@ class LLMThread(models.Model):
         """
         if not body or isinstance(body, Markup):
             return body
-        return markdown2.markdown(emoji.demojize(body))
+        return markdown_to_html(body)
+
+    def _llm_body_values(self, body, body_json=None):
+        """``mail.message`` values for assistant text.
+
+        Args:
+            body: Markdown (``str``) or ready HTML (``Markup``)
+            body_json (dict): structured data to store on the same message
+
+        Returns:
+            dict: ``body`` as HTML, and ``body_json`` with the Markdown source
+        """
+        if body and not isinstance(body, Markup):
+            body_json = {**(body_json or {}), MARKDOWN_SOURCE_KEY: str(body)}
+        return {"body": self._process_llm_body(body), "body_json": body_json}
+
+    def _llm_stream_partial(self, message, content, throttle):
+        """Store and send text that is still being received.
+
+        The source is saved with every update, so a stopped or failed stream
+        keeps exactly what the user saw.
+        """
+        if not throttle.due(len(content)):
+            return
+        body = self._process_llm_body(stabilize_partial(content))
+        if body:
+            message.write({"body": body, "body_json": {MARKDOWN_SOURCE_KEY: content}})
+            yield {"type": "message_chunk", "message": message.to_store_format()}
+        throttle.done()
+
+    @api.model
+    def _llm_diagrams_available(self):
+        """Whether an installed module draws Mermaid diagrams in the web client."""
+        return "mh.mermaid.runtime" in self.env
 
     # ============================================================================
     # STREAMING MESSAGE CREATION
@@ -520,12 +556,13 @@ class LLMThread(models.Model):
         """
         message = None
         accumulated_content = ""
+        throttle = StreamThrottle()
 
         for chunk in stream:
             # Initialize message on first content
             if message is None and chunk.get("content"):
                 message = self.message_post(
-                    body=placeholder_text,
+                    body=escape(placeholder_text),
                     llm_role=llm_role,
                     author_id=False,
                     **kwargs,
@@ -535,17 +572,24 @@ class LLMThread(models.Model):
             # Handle content streaming
             if chunk.get("content"):
                 accumulated_content += chunk["content"]
-                message.write({"body": self._process_llm_body(accumulated_content)})
-                yield {"type": "message_chunk", "message": message.to_store_format()}
+                yield from self._llm_stream_partial(
+                    message, accumulated_content, throttle
+                )
 
             # Handle errors
             if chunk.get("error"):
+                if message:
+                    message.write(self._llm_body_values(accumulated_content))
+                    yield {
+                        "type": "message_update",
+                        "message": message.to_store_format(),
+                    }
                 yield {"type": "error", "error": chunk["error"]}
                 return message
 
         # Final update for assistant message
         if message and accumulated_content:
-            message.write({"body": self._process_llm_body(accumulated_content)})
+            message.write(self._llm_body_values(accumulated_content))
             yield {"type": "message_update", "message": message.to_store_format()}
 
         return message

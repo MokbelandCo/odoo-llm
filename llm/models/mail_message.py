@@ -23,6 +23,9 @@ IMAGE_MIMETYPES = STANDARD_IMAGE_MIMETYPES
 
 PDF_MIMETYPES = ("application/pdf",)
 
+# Key of ``body_json`` holding the Markdown an assistant message was written in.
+MARKDOWN_SOURCE_KEY = "llm_markdown"
+
 # Audio mimetypes - only supported by OpenAI gpt-4o-audio-preview models
 AUDIO_MIMETYPES = (
     "audio/wav",
@@ -241,10 +244,52 @@ class MailMessage(models.Model):
             if not message:
                 continue
             vals["llm_role"] = message.llm_role
-            vals["body_json"] = message.body_json
+            body_json = message.body_json
+            source = message._llm_markdown_source()
+            if source:
+                body_json = {
+                    key: value
+                    for key, value in body_json.items()
+                    if key != MARKDOWN_SOURCE_KEY
+                } or False
+            vals["body_json"] = body_json
+            vals["llm_markdown"] = source
             if message.llm_role:
                 vals["is_note"] = True
         return vals_list
+
+    def write(self, vals):
+        """Forget the Markdown source of a message whose body is edited."""
+        if "body" in vals and "body_json" not in vals:
+            for message in self:
+                if message._llm_markdown_source():
+                    message.body_json = {
+                        key: value
+                        for key, value in message.body_json.items()
+                        if key != MARKDOWN_SOURCE_KEY
+                    } or False
+        return super().write(vals)
+
+    def _llm_markdown_source(self):
+        """Markdown this assistant message was written in, or False."""
+        self.ensure_one()
+        body_json = self.body_json
+        if self.llm_role != "assistant" or not isinstance(body_json, dict):
+            return False
+        source = body_json.get(MARKDOWN_SOURCE_KEY)
+        return source if isinstance(source, str) and source else False
+
+    def _llm_context_text(self):
+        """Text of this message for a model: the exact Markdown when known.
+
+        ``html2plaintext`` flattens tables and rewrites emphasis, so it is only
+        the fallback for user messages and rows without a stored source.
+        """
+        self.ensure_one()
+        source = self._llm_markdown_source()
+        if source:
+            return source
+        return tools.html2plaintext(self.body) if self.body else ""
 
     def to_store_format(self):
         """Serialize a message for the Odoo 17 mail JS store / EventSource stream."""

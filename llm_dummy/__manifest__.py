@@ -9,11 +9,16 @@
     "author": "mokbelhealth inc.",
     "website": "https://www.mokbelhealth.com",
     "category": "Technical",
-    "version": "17.0.1.1.0",
+    "version": "17.0.1.2.0",  # Last updated: mh-1995
     "depends": ["llm", "llm_thread", "llm_assistant"],
     "data": [
         "data/llm_dummy_data.xml",
     ],
+    "assets": {
+        "web.assets_tests": [
+            "llm_dummy/static/tests/tours/**/*",
+        ],
+    },
     "license": "Other proprietary",
     "installable": True,
     "application": False,

@@ -1,6 +1,6 @@
 import logging
 
-from odoo import models, tools
+from odoo import models
 
 _logger = logging.getLogger(__name__)
 
@@ -11,9 +11,7 @@ class MailMessage(models.Model):
     def letta_format_message(self):
         """Provider-specific formatting for Letta."""
         self.ensure_one()
-        body = self.body
-        if body:
-            body = tools.html2plaintext(body)
+        body = self._llm_context_text()
 
         if self.is_llm_user_message()[self]:
             formatted_message = {"role": "user"}

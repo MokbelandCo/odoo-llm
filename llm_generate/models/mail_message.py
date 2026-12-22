@@ -32,7 +32,9 @@ class MailMessage(models.Model):
             url = url_data["url"]
 
             if content_type.startswith("image/"):
-                markdown_parts.append(f"![Generated Image {i+1}]({url})")
+                # Only same-origin images are embedded in chat messages.
+                src = f"/web/image/{attachment.id}" if attachment else url
+                markdown_parts.append(f"![Generated Image {i+1}]({src})")
             elif content_type.startswith("video/"):
                 markdown_parts.append(f"[Generated Video {i+1}]({url})")
             elif content_type.startswith("audio/"):

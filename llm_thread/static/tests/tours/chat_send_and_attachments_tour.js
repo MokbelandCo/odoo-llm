@@ -334,9 +334,17 @@ registry.category("web_tour.tours").add("llm_thread_send_and_attachments_tour", 
           "SSE message_update must update existing Message record in place"
         );
 
-        // Verify failed/unacknowledged send preserves draft text in composer
+        // The message shows and the composer empties before the server confirms;
+        // a failed send removes the message and gives the draft back.
         const originalStart = llmStore.startLLMStreaming;
+        const shownCopies = () =>
+          [...document.querySelectorAll(".o-mail-Message-body")].filter((el) =>
+            el.innerText.includes("UNSENT_DRAFT_MUST_SURVIVE")
+          ).length;
+        let confirm = null;
+        const confirmation = new Promise((resolve) => (confirm = resolve));
         llmStore.startLLMStreaming = async (tid) => {
+          await confirmation;
           llmStore.handleStreamMessage(tid, { type: "done" });
           return { posted: false, error: "done_without_user_post" };
         };
@@ -345,8 +353,17 @@ registry.category("web_tour.tours").add("llm_thread_send_and_attachments_tour", 
           typeInComposer(input, "UNSENT_DRAFT_MUST_SURVIVE");
           pressEnter(input);
           await new Promise((r) => setTimeout(r, 150));
+          assert(shownCopies() === 1, "Message must show before the confirmation");
+          assert(input.value === "", "Composer must be empty before the confirmation");
+          typeInComposer(input, "typed meanwhile");
+          confirm();
+          for (let i = 0; i < 40 && shownCopies(); i++) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          assert(shownCopies() === 0, "A message that was not sent must disappear");
           assert(
-            activeThread.composer.textInputContent === "UNSENT_DRAFT_MUST_SURVIVE",
+            activeThread.composer.textInputContent ===
+              "UNSENT_DRAFT_MUST_SURVIVE\ntyped meanwhile",
             `Unsent draft must be preserved on failed send, got: ${activeThread.composer.textInputContent}`
           );
         } finally {

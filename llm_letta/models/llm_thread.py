@@ -401,16 +401,14 @@ class LLMThread(models.Model):
             },
         }
 
-    def _process_llm_body(self, body):
-        """Override to handle Letta's specific escape sequence formatting."""
-        if not body:
+    def _letta_unescape(self, body):
+        """Restore the whitespace Letta streams as split escape sequences."""
+        if not body or self.provider_id.service != "letta":
             return body
+        return body.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
 
-        # Only apply Letta-specific cleaning if using Letta provider
-        # This preserves emojis and other unicode characters
-        if self.provider_id and self.provider_id.service == "letta":
-            # Handle Letta's split escape sequences
-            body = body.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
+    def _process_llm_body(self, body):
+        return super()._process_llm_body(self._letta_unescape(body))
 
-        # Call parent's implementation for standard markdown processing
-        return super()._process_llm_body(body)
+    def _llm_body_values(self, body, body_json=None):
+        return super()._llm_body_values(self._letta_unescape(body), body_json)

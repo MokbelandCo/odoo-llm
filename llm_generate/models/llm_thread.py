@@ -163,8 +163,9 @@ class LLMThread(models.Model):
         markdown_content, attachments = generated_message.process_generation_urls(urls)
 
         # Update message with final markdown content (process markdown to HTML)
-        html_content = self._process_llm_body(markdown_content)
-        generated_message.write({"body": html_content})
+        generated_message.write(
+            self._llm_body_values(markdown_content, generated_message.body_json)
+        )
 
         # Yield the successful result
         yield {

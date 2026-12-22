@@ -1,7 +1,11 @@
 import logging
 
+from markupsafe import Markup
+
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
+
+from odoo.addons.llm_thread.markdown_render import StreamThrottle
 
 _logger = logging.getLogger(__name__)
 
@@ -474,6 +478,7 @@ class LLMThread(models.Model):
         accumulated_content = ""
         collected_tool_calls = []
         provider_state = None
+        throttle = StreamThrottle()
 
         for chunk in stream_response:
             if chunk.get("provider_state"):
@@ -482,7 +487,7 @@ class LLMThread(models.Model):
             # Initialize message on first content
             if message is None and chunk.get("content"):
                 message = self.message_post(
-                    body="Thinking...",
+                    body=Markup("Thinking..."),
                     llm_role="assistant",
                     author_id=False,
                 )
@@ -491,8 +496,9 @@ class LLMThread(models.Model):
             # Handle content streaming
             if chunk.get("content"):
                 accumulated_content += chunk["content"]
-                message.write({"body": self._process_llm_body(accumulated_content)})
-                yield {"type": "message_chunk", "message": message.to_store_format()}
+                yield from self._llm_stream_partial(
+                    message, accumulated_content, throttle
+                )
 
             # Collect tool calls for processing
             if chunk.get("tool_calls"):
@@ -503,6 +509,12 @@ class LLMThread(models.Model):
 
             # Handle errors
             if chunk.get("error"):
+                if message:
+                    message.write(self._llm_body_values(accumulated_content))
+                    yield {
+                        "type": "message_update",
+                        "message": message.to_store_format(),
+                    }
                 yield {"type": "error", "error": chunk["error"]}
                 return message
 
@@ -524,14 +536,14 @@ class LLMThread(models.Model):
                 yield {"type": "message_create", "message": message.to_store_format()}
             else:
                 # Update existing message with tool calls
-                message.write({"body_json": body_json})
+                message.write(self._llm_body_values(accumulated_content, body_json))
                 self._store_provider_state(message, provider_state)
                 # Commit to ensure update is saved
                 self.env.cr.commit()
                 yield {"type": "message_update", "message": message.to_store_format()}
         elif message and accumulated_content:
             # Final update for assistant message without tool calls
-            message.write({"body": self._process_llm_body(accumulated_content)})
+            message.write(self._llm_body_values(accumulated_content))
             self._store_provider_state(message, provider_state)
             yield {"type": "message_update", "message": message.to_store_format()}
 
@@ -556,7 +568,7 @@ class LLMThread(models.Model):
 
         # Create assistant message with body_json (handled by message_post override)
         assistant_message = self.message_post(
-            body=self._process_llm_body(content) if content else "",
+            body=content or "",
             body_json=body_json,
             llm_role="assistant",
             author_id=False,

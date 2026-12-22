@@ -13,7 +13,7 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.18.0",  # Last updated: mh-1824 pre-create llm_role
+    "version": "17.0.1.19.0",  # Last updated: mh-1995
     "depends": ["mail", "web"],
     "pre_init_hook": "pre_init_hook",
     "data": [

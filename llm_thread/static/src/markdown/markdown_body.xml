@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<templates xml:space="preserve">
+    <t t-name="llm_thread.LLMMarkdownBody">
+        <div class="o_llm_md o_llm_md_body" t-ref="root" t-on-click="onClick" />
+    </t>
+</templates>

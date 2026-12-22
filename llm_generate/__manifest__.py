@@ -1,6 +1,6 @@
 {
     "name": "LLM Content Generation",
-    "version": "17.0.2.0.1",
+    "version": "17.0.2.1.0",  # Last updated: mh-1995
     "category": "Productivity/Discuss",
     "summary": "Content generation capabilities for LLM models",
     "description": """

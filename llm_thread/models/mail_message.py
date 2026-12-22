@@ -6,10 +6,13 @@ from markupsafe import Markup
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, MissingError, UserError, ValidationError
 from odoo.osv import expression
+from odoo.tools import html2plaintext
 
 from odoo.addons.llm_tool.record_reference import iter_record_references
 
 from .. import record_links
+from ..markdown_legacy import recover_legacy_body
+from ..markdown_render import markdown_to_text
 
 _logger = logging.getLogger(__name__)
 
@@ -63,8 +66,22 @@ class MailMessage(models.Model):
             message = messages_by_id.get(vals.get("id"))
             if message:
                 vals["user_vote"] = message.user_vote
+                if (
+                    message.model == "llm.thread"
+                    and message.llm_role == "assistant"
+                    and not message._llm_markdown_source()
+                ):
+                    vals["body"] = recover_legacy_body(vals.get("body"))
         self._llm_format_record_links(vals_list, messages_by_id)
         return vals_list
+
+    def _llm_plain_text(self):
+        """Readable text for channels that cannot show Markdown or HTML."""
+        self.ensure_one()
+        source = self._llm_markdown_source()
+        if source:
+            return markdown_to_text(source, diagram_label=_("[diagram]"))
+        return html2plaintext(self.body) if self.body else ""
 
     # ------------------------------------------------------------------
     # Record links (see llm_thread/docs/RECORD_LINKS.md)

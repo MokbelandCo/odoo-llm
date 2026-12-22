@@ -9,7 +9,8 @@ jsonref
 jsonschema
 letta-client
 llama_index
-markdown2
+markdown-it-py>=3.0
+mdit-py-plugins>=0.4
 markdownify
 mcp>=1.30.0,<2
 mistralai
