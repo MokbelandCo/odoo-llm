@@ -35,16 +35,51 @@
             expr="//div[hasclass('o-mail-Message-content')]"
             position="inside"
         >
+            <!-- One summary row for a finished run of tool calls -->
+            <button
+                t-if="llmToolRunSummary"
+                type="button"
+                class="o_llm_tool_run_summary btn btn-link btn-sm text-start text-decoration-none"
+                t-att-class="{ 'mt-2': hasToolCalls and hasAssistantVisibleText }"
+                t-att-aria-expanded="isLLMToolRunExpanded ? 'true' : 'false'"
+                t-on-click="onClickLLMToolRunSummary"
+            >
+                <i
+                    t-attf-class="fa fa-fw {{ isLLMToolRunExpanded ? 'fa-caret-down' : 'fa-caret-right' }}"
+                    aria-hidden="true"
+                />
+                <i
+                    t-if="llmToolRunSummary.hasFailure"
+                    class="o_llm_tool_run_failure_icon fa fa-exclamation-circle me-1"
+                    aria-hidden="true"
+                />
+                <t t-foreach="llmToolRunSummary.parts" t-as="part" t-key="part_index">
+                    <t t-if="!part_first" t-esc="' · '" />
+                    <span class="text-nowrap" t-esc="part" />
+                </t>
+            </button>
+
             <!-- Orphan Tool Message Display (not paired with an assistant tool_call) -->
-            <t t-if="isToolMessage">
+            <div
+                t-if="isToolMessage"
+                class="o_llm_tool_rows"
+                t-att-class="{
+                    'o_llm_tool_rows_in_run': props.llmToolRun,
+                    'd-none': areLLMToolRowsHidden,
+                }"
+            >
                 <LLMToolMessage message="message" />
-            </t>
+            </div>
 
             <!-- Assistant Message with Tool Calls (each paired by stable tool_call_id) -->
             <t t-if="hasToolCalls">
                 <div
                     class="o_llm_tool_rows"
-                    t-att-class="{ 'mt-2': hasAssistantVisibleText }"
+                    t-att-class="{
+                        'mt-2': hasAssistantVisibleText and !llmToolRunSummary,
+                        'o_llm_tool_rows_in_run': props.llmToolRun,
+                        'd-none': areLLMToolRowsHidden,
+                    }"
                 >
                     <t
                         t-foreach="pairedToolRows"

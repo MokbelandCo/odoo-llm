@@ -1,10 +1,13 @@
 /** @odoo-module **/
 
 import { Thread } from "@mail/core/common/thread";
+import { reactive, useState } from "@odoo/owl";
 import {
+  computeSettledToolRuns,
   computeThreadToolGrouping,
   isCompactToolOnlyMessage,
 } from "@llm_thread/utils/tool_grouping";
+import { browser } from "@web/core/browser/browser";
 import { patch } from "@web/core/utils/patch";
 import { useService } from "@web/core/utils/hooks";
 
@@ -16,10 +19,27 @@ patch(Thread.prototype, {
   setup() {
     super.setup();
     try {
-      this._llmStore = useService("llm.store");
+      this._llmStore = useState(useService("llm.store"));
     } catch (_error) {
       this._llmStore = null;
     }
+    // Ids of the messages whose tool run is expanded. Only messages subscribe
+    // to it: re-rendering the thread would scroll it back to the bottom.
+    this.llmExpandedToolRuns = reactive(new Set());
+    this.holdLLMScroll = () => {
+      const scrollable = this.scrollableRef.el;
+      if (!scrollable) {
+        return;
+      }
+      // A thread left at "bottom" would follow the added rows and push the
+      // clicked summary out of view.
+      this.props.thread.scrollTop = scrollable.scrollTop;
+      // Once the rows are rendered, let the thread follow new messages again
+      // if it still is at the bottom.
+      browser.requestAnimationFrame(() =>
+        browser.requestAnimationFrame(() => scrollable.dispatchEvent(new Event("scroll")))
+      );
+    };
   },
 
   get llmStore() {
@@ -139,6 +159,19 @@ patch(Thread.prototype, {
       return ordered;
     }
     return ordered.filter((msg) => !suppressed.has(msg.id));
+  },
+
+  /**
+   * Finished tool runs shown behind one summary row, by message id. The
+   * chatter (newest first) keeps its individual rows.
+   */
+  get llmToolRuns() {
+    if (!this.isLLMThread || this.props.order !== "asc") {
+      return null;
+    }
+    return computeSettledToolRuns(this.props.thread.nonEmptyMessages, {
+      isStreaming: Boolean(this.llmStore?.isStreamingThread(this.props.thread.id)),
+    });
   },
 
   /**

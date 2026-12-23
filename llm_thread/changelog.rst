@@ -1,3 +1,12 @@
+17.0.1.21.0 (2026-12-23)
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+* [ADD] Finished tool calls collapse into one summary row per run, e.g.
+  "8 tools ran · 6 successful · 2 failed". It expands to the existing rows,
+  which keep their own details. A turn that is streaming, running or waiting
+  for the user keeps all its rows visible. Modules with their own statuses
+  patch ``toolOutcomes`` (``static/src/utils/tool_grouping.js``)
+
 17.0.1.8.0 (2026-11-18)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
