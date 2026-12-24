@@ -7,6 +7,8 @@ import { Message as MessageModel } from "@mail/core/common/message_model";
 import {
   computeThreadToolGrouping,
   getMessagePlainText,
+  getToolCallKey,
+  getToolRunSummaryParts,
   isCompactToolOnlyMessage,
 } from "@llm_thread/utils/tool_grouping";
 import { patch } from "@web/core/utils/patch";
@@ -17,6 +19,7 @@ import { patch } from "@web/core/utils/patch";
  */
 patch(Message, {
   components: { ...Message.components, LLMMarkdownBody, LLMToolMessage },
+  props: [...Message.props, "llmToolRun?", "llmExpandedToolRuns?", "holdLLMScroll?"],
 });
 
 /**
@@ -95,8 +98,8 @@ patch(Message.prototype, {
       this.props.message?.originThread?.nonEmptyMessages ||
       [];
     const grouping = computeThreadToolGrouping(threadMessages);
-    return calls.map((toolCall, idx) => {
-      const callId = toolCall?.id ? String(toolCall.id) : `call_${this.props.message.id}_${idx}`;
+    const rows = calls.map((toolCall, idx) => {
+      const callId = getToolCallKey(this.props.message, toolCall, idx);
       return {
         callId,
         toolCall,
@@ -104,6 +107,48 @@ patch(Message.prototype, {
         attempts: grouping.toolAttemptsByCallId.get(callId) || [],
       };
     });
+    const rowKeys = this.props.llmToolRun?.rowKeys;
+    return rowKeys ? rows.filter((row) => rowKeys.has(row.callId)) : rows;
+  },
+
+  get isLLMToolRunExpanded() {
+    return Boolean(
+      this.props.llmToolRun?.run.messageIds.some((id) =>
+        this.props.llmExpandedToolRuns.has(id)
+      )
+    );
+  },
+
+  /**
+   * Finished rows stay mounted while collapsed, so each row keeps its own
+   * disclosure state.
+   */
+  get areLLMToolRowsHidden() {
+    return Boolean(this.props.llmToolRun) && !this.isLLMToolRunExpanded;
+  },
+
+  get llmToolRunSummary() {
+    if (!this.props.llmToolRun?.isLeader) {
+      return null;
+    }
+    const { run } = this.props.llmToolRun;
+    return {
+      parts: getToolRunSummaryParts(run),
+      hasFailure: Boolean(run.counts.failed),
+    };
+  },
+
+  onClickLLMToolRunSummary() {
+    const { messageIds } = this.props.llmToolRun.run;
+    const isExpanded = this.isLLMToolRunExpanded;
+    this.props.holdLLMScroll();
+    for (const id of messageIds) {
+      if (isExpanded) {
+        this.props.llmExpandedToolRuns.delete(id);
+      } else {
+        this.props.llmExpandedToolRuns.add(id);
+      }
+    }
   },
 
   /**
@@ -120,6 +165,11 @@ patch(Message.prototype, {
         res["o-llm-message-tool-compact"] = true;
         res["mt-2"] = false;
         res["py-1"] = false;
+        const toolRun = this.props.llmToolRun;
+        res["d-none"] =
+          Boolean(toolRun) &&
+          !toolRun.isLeader &&
+          (this.areLLMToolRowsHidden || toolRun.rowKeys.size === 0);
       }
       if (this.llmRole === "assistant" && this.props.message?.isPending) {
         res["o-llm-message-streaming"] = true;

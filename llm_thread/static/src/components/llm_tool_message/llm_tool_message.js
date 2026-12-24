@@ -122,7 +122,17 @@ export class LLMToolMessage extends Component {
       case "rejected":
         return _t("Denied");
       case "cancelled":
+      case "canceled":
         return _t("Cancelled");
+      case "blocked":
+      case "policy_blocked":
+        return _t("Blocked");
+      case "expired":
+      case "timeout":
+      case "timed_out":
+        return _t("Expired");
+      case "unavailable":
+        return _t("Unavailable");
       case "mcp_auth_pending":
         return _t("Auth required");
       case "mcp_install_pending":

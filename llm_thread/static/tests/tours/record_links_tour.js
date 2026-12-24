@@ -9,6 +9,7 @@ const POPUP = ".o-llm-ChatWindow";
 const INLINE_LINK =
   "a.o_llm_record_link:not(.o_llm_tool_record_link):contains(Click here)";
 const FALLBACK_LINK = `a.o_llm_tool_record_link:contains(${PARTNER_NAME})`;
+const TOOL_RUN = ".o_llm_tool_run_summary:contains(1 tool ran)";
 const DRAFT = "draft kept across navigation";
 
 function services() {
@@ -55,6 +56,10 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
       },
     },
     {
+      content: "Expand the finished tool run",
+      trigger: `${CHAT} ${TOOL_RUN}`,
+    },
+    {
       content: "Fallback link rendered on the tool result",
       trigger: `${CHAT} ${FALLBACK_LINK}`,
       isCheck: true,
@@ -98,6 +103,10 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
           );
         }
       },
+    },
+    {
+      content: "Expand the finished tool run again",
+      trigger: `${CHAT} ${TOOL_RUN}`,
     },
     {
       content: "Click the fallback link of the tool result",

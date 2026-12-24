@@ -7,5 +7,13 @@
         >
             <attribute name="t-foreach">visibleMessages</attribute>
         </xpath>
+        <xpath expr="//t[@t-foreach='visibleMessages']" position="before">
+            <t t-set="llmToolRunByMessageId" t-value="llmToolRuns" />
+        </xpath>
+        <xpath expr="//t[@t-foreach='visibleMessages']//Message" position="attributes">
+            <attribute name="llmToolRun">llmToolRunByMessageId?.get(msg.id)</attribute>
+            <attribute name="llmExpandedToolRuns">llmExpandedToolRuns</attribute>
+            <attribute name="holdLLMScroll">holdLLMScroll</attribute>
+        </xpath>
     </t>
 </templates>

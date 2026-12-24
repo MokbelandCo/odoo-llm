@@ -7,6 +7,40 @@
   min-width: 0;
 }
 
+// Rows of a finished run are indented under its summary, across all its messages
+.o_llm_tool_rows.o_llm_tool_rows_in_run {
+  padding-left: 0.75rem;
+}
+
+// Summary row of a finished tool run. The extra class outweighs the larger
+// button font of the web client on touch devices.
+.o-llm-message .o_llm_tool_run_summary.btn.btn-sm {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 1.5rem;
+  padding: 0.125rem 0.25rem;
+  border: 0;
+  color: var(--bs-secondary-color, #6c757d);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+
+  &:hover {
+    color: var(--bs-body-color, #212529);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--bs-primary, #714b67);
+    outline-offset: 1px;
+  }
+
+  .o_llm_tool_run_failure_icon {
+    color: var(--bs-danger, #dc3545);
+  }
+}
+
 .o_llm_tool_result.o_llm_tool_row {
   border: 0;
   border-radius: 0.25rem;
