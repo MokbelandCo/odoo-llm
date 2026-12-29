@@ -1,6 +1,6 @@
 {
     "name": "LLM MCP Client",
-    "version": "17.0.1.4.1",
+    "version": "17.0.1.5.0",
     "category": "Technical",
     "summary": "MCP client that imports tools from external Model Context Protocol servers",
     "description": """
@@ -29,6 +29,7 @@
     "data": [
         "security/llm_mcp_security.xml",
         "security/ir.model.access.csv",
+        "data/b2b_portal_assets.xml",
         "views/llm_mcp_server_views.xml",
         "views/llm_tool_views.xml",
         "views/llm_menu_views.xml",
