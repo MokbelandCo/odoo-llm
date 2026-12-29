@@ -25,6 +25,9 @@ class TestLLMMCPInstallPlugin(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         cls.Server = cls.env["llm.mcp.server"]
         cls.InstallReq = cls.env["llm.mcp.install.request"]
         cls.AITools = cls.env["llm.mcp.ai.tools"]
