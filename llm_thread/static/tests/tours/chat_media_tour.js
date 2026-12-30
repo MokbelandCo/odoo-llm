@@ -2,6 +2,12 @@
 
 import { registry } from "@web/core/registry";
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+
 const CHAT = ".o_LLMChatContainer";
 const COMPOSER = `${CHAT} .o-mail-Composer`;
 const MIC = `${COMPOSER} .o-llm-voice-composer-record`;
@@ -115,10 +121,12 @@ registry.category("web_tour.tours").add("llm_thread_chat_media_tour", {
     {
       content: "Start a mocked recording",
       trigger: MIC,
+      run: "click",
     },
     {
       content: "Stop the mocked recording",
       trigger: `${COMPOSER} .o-llm-voice-composer-stop`,
+      run: "click",
     },
     {
       content: "After stop, preview/progress/error UI is shown (never auto-submits)",

@@ -2,6 +2,12 @@
 
 import { registry } from "@web/core/registry";
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+
 const CHAT = ".o_LLMChatContainer";
 const COMPOSER = `${CHAT} .o-mail-Composer`;
 const INPUT = `${COMPOSER} .o-mail-Composer-input`;
@@ -97,6 +103,7 @@ registry.category("web_tour.tours").add("llm_thread_send_and_attachments_tour", 
     {
       content: "Wait for primary LLM thread to be active",
       trigger: `${CHAT} .o-llm-thread-active`,
+      isCheck: true,
     },
     {
       content: "Verify Odoo 17 composer model and send plain text via Enter",
@@ -380,6 +387,7 @@ registry.category("web_tour.tours").add("llm_thread_popup_send_and_chatter_tour"
     {
       content: "Open LLM chat popup from systray",
       trigger: ".o-llm-Systray-toggler",
+      run: "click",
     },
     {
       content: "Type and send a message inside the popup composer",

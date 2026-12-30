@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from odoo.exceptions import AccessError
 from odoo.tests.common import TransactionCase, tagged
 
@@ -9,6 +11,9 @@ class TestMcpPluginSearch(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         internal_group = cls.env.ref("base.group_user")
         portal_group = cls.env.ref("base.group_portal")
         Users = cls.env["res.users"].with_context(no_reset_password=True)
@@ -36,8 +41,17 @@ class TestMcpPluginSearch(TransactionCase):
                 "groups_id": [(6, 0, [portal_group.id])],
             }
         )
+        services = cls.env["llm.provider"]._get_available_services()
+        if services:
+            service = services[0][0]
+        else:
+            service = "dummy_test"
+            provider_class = type(cls.env["llm.provider"])
+            cls.startClassPatcher(patch.object(
+                provider_class, "_get_available_services",
+                return_value=[(service, "Dummy Test")]))
         cls.provider = cls.env["llm.provider"].create(
-            {"name": "MH1794 Provider", "service": "dummy", "active": True}
+            {"name": "MH1794 Provider", "service": service, "active": True}
         )
         cls.model = cls.env["llm.model"].create(
             {

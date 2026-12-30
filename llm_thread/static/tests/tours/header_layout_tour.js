@@ -2,6 +2,12 @@
 
 import { registry } from "@web/core/registry";
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+
 const THREAD_NAME =
   "Header Layout Tour Thread with a deliberately long title for the popup header";
 const PROVIDER_NAME = "Header Tour Provider";
@@ -32,9 +38,13 @@ registry.category("web_tour.tours").add("llm_thread_header_layout_tour", {
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     {
+      content: "Ready for: Full-screen chat shows readable inline settings toggles",
+      trigger: `${INLINE_SETTINGS} .dropdown-toggle:contains(${PROVIDER_NAME})`,
+      isCheck: true,
+    },
+    {
       content: "Full-screen chat shows readable inline settings toggles",
       trigger: `${CHAT} .o-llm-thread-active[title="${THREAD_NAME}"]`,
-      extra_trigger: `${INLINE_SETTINGS} .dropdown-toggle:contains(${PROVIDER_NAME})`,
       run() {
         const toggles = settingToggles(document.querySelector(INLINE_SETTINGS));
         const labels = toggles.map((toggle) => toggle.innerText.trim());
@@ -56,6 +66,7 @@ registry.category("web_tour.tours").add("llm_thread_header_layout_tour", {
     {
       content: "Open the provider menu",
       trigger: `${INLINE_SETTINGS} .dropdown-toggle:contains(${PROVIDER_NAME})`,
+      run: "click",
     },
     {
       content: "Provider menu lists the providers",
@@ -98,6 +109,7 @@ registry.category("web_tour.tours").add("llm_thread_header_layout_tour", {
     {
       content: "Open the compact settings menu",
       trigger: MORE,
+      run: "click",
     },
     {
       content: "Compact menu holds the labelled settings toggles",
@@ -115,6 +127,7 @@ registry.category("web_tour.tours").add("llm_thread_header_layout_tour", {
     {
       content: "Open the Tools submenu from the compact menu",
       trigger: `${MORE_MENU} .o-llm-thread-header-tools > .dropdown-toggle`,
+      run: "click",
     },
     {
       content: "Tools submenu opens beside the compact menu, inside the viewport",
@@ -136,6 +149,7 @@ registry.category("web_tour.tours").add("llm_thread_header_layout_tour", {
     {
       content: "Enable the tour tool",
       trigger: `${TOOLS_MENU} label:contains(${TOOL_NAME})`,
+      run: "click",
     },
     {
       content: "Tools toggle counts the enabled tool",

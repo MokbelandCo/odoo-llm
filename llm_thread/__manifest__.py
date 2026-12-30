@@ -32,7 +32,7 @@ Use cases include customer support automation, data analysis, training assistanc
 Contact: support@apexive.com
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.21.0",  # Last updated: mh-2047
+    "version": "17.0.1.23.0",  # Last updated: commit 5b9c6e7b5 (2026-12-30)
     "depends": ["base", "mail", "web", "llm", "llm_tool", "mh_web_mermaid"],
     "pre_init_hook": "pre_init_hook",
     "author": "Apexive Solutions LLC",

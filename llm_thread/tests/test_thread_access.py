@@ -20,6 +20,9 @@ class TestThreadAccess(TransactionCase):
 
     def setUp(self):
         super().setUp()
+        if not self.registry.in_test_mode():
+            self.registry.enter_test_mode(self.cr)
+            self.addCleanup(self.registry.leave_test_mode)
         services = self.env["llm.provider"]._selection_service()
         if not services:
             self.skipTest("No LLM provider service is available")

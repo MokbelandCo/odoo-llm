@@ -8,6 +8,15 @@ function assert(condition, message) {
   }
 }
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+function typeText(text) {
+  return (helpers) => (helpers.edit ? helpers.edit(text) : helpers.text(text));
+}
+
 registry.category("web_tour.tours").add("llm_thread_popup_and_title_sync_tour", {
   test: true,
   steps: () => [
@@ -60,7 +69,7 @@ registry.category("web_tour.tours").add("llm_thread_popup_and_title_sync_tour", 
     {
       content: "Type unsent draft text into full-screen composer",
       trigger: ".o_LLMChatContainer .o-mail-Composer-input",
-      run: "text Unsent draft text preserved",
+      run: typeText("Unsent draft text preserved"),
     },
     {
       content: "Re-open popup so both full-screen and popup show the same thread simultaneously",

@@ -2,6 +2,12 @@
 
 import { registry } from "@web/core/registry";
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+
 const CHAT = ".o_LLMChatContainer";
 const INLINE_SETTINGS = `${CHAT} .o-llm-thread-header-settings:not(.o-llm-thread-header-settings--compact)`;
 const TOOLS_TOGGLE = `${INLINE_SETTINGS} .o-llm-thread-header-tools > .dropdown-toggle`;
@@ -22,19 +28,29 @@ registry.category("web_tour.tours").add("llm_thread_tool_selection_tour", {
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     {
+      content: "Ready for: Start a new chat",
+      trigger: `${CHAT} .o-llm-thread-active`,
+      isCheck: true,
+    },
+    {
       content: "Start a new chat",
       trigger: `${CHAT} button[title="New Thread"]`,
-      extra_trigger: `${CHAT} .o-llm-thread-active`,
+      run: "click",
+    },
+    {
+      content: "Ready for: The new chat counts only the Default tool",
+      trigger: `${TOOLS_TOGGLE}:contains("(1)")`,
+      isCheck: true,
     },
     {
       content: "The new chat counts only the Default tool",
       trigger: `${CHAT} .o-llm-thread-active[title^="Chat "]`,
-      extra_trigger: `${TOOLS_TOGGLE}:contains((1))`,
       isCheck: true,
     },
     {
       content: "Open the Tools menu",
       trigger: TOOLS_TOGGLE,
+      run: "click",
     },
     {
       content: "Default tool is selected, optional is not, Always Include is hidden",
@@ -56,11 +72,16 @@ registry.category("web_tour.tours").add("llm_thread_tool_selection_tour", {
     {
       content: "Remove the Default tool from this chat",
       trigger: `${TOOLS_LIST} label:contains(${DEFAULT_TOOL})`,
+      run: "click",
+    },
+    {
+      content: "Ready for: The Default tool is unchecked and no longer counted",
+      trigger: `${TOOLS_TOGGLE}:not(:contains("(1)"))`,
+      isCheck: true,
     },
     {
       content: "The Default tool is unchecked and no longer counted",
       trigger: `${TOOLS_LIST} .form-check:has(label:contains(${DEFAULT_TOOL})) input:not(:checked):not([disabled])`,
-      extra_trigger: `${TOOLS_TOGGLE}:not(:contains("(1)"))`,
       isCheck: true,
     },
   ],

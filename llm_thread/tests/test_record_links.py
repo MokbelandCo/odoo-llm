@@ -20,6 +20,9 @@ class TestRecordLinks(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         services = cls.env["llm.provider"]._selection_service()
         cls.provider = cls.env["llm.provider"].create(
             {
@@ -48,6 +51,10 @@ class TestRecordLinks(TransactionCase):
             cls.env, login="llm_record_link_other", groups="base.group_user"
         )
         cls.other_company = cls.env["res.company"].create({"name": "Other Co"})
+        # user_permissions gives new companies to users whose groups name no company.
+        (cls.user | cls.other_user).write(
+            {"company_ids": [(6, 0, cls.env.company.ids)]}
+        )
         cls.partner = cls.env["res.partner"].create({"name": "Linked Partner"})
 
     def setUp(self):

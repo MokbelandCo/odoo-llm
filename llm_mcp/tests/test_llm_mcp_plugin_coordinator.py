@@ -16,6 +16,9 @@ class TestLLMMCPPluginCoordinator(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         cls.Server = cls.env["llm.mcp.server"]
         cls.Tool = cls.env["llm.tool"]
         cls.Cred = cls.env["llm.mcp.user.credential"]

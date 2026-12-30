@@ -14,6 +14,15 @@ function tagNames() {
   );
 }
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+function typeText(text) {
+  return (helpers) => (helpers.edit ? helpers.edit(text) : helpers.text(text));
+}
+
 registry.category("web_tour.tours").add("llm_assistant_tool_selection_tour", {
   test: true,
   url: "/web#action=llm_assistant.action_llm_assistant",
@@ -21,24 +30,27 @@ registry.category("web_tour.tours").add("llm_assistant_tool_selection_tour", {
     {
       content: "Create an assistant",
       trigger: ".o_list_button_add",
+      run: "click",
     },
     {
       content: "Name it",
       trigger: ".o_field_widget[name=name] input",
-      run: "text Tool Selection Tour Assistant",
+      run: typeText("Tool Selection Tour Assistant"),
     },
     {
       content: "Pick the prompt",
       trigger: ".o_field_widget[name=prompt_id] input",
-      run: `text ${PROMPT}`,
+      run: typeText(PROMPT),
     },
     {
       content: "Select the prompt in the dropdown",
       trigger: `.o_field_widget[name=prompt_id] .o-autocomplete--dropdown-item:contains(${PROMPT})`,
+      run: "click",
     },
     {
       content: "Open the Tools page",
       trigger: ".o_notebook .nav-link:contains(Tools)",
+      run: "click",
     },
     {
       content: "Preferred Tools start with the Default tool only",
@@ -53,12 +65,17 @@ registry.category("web_tour.tours").add("llm_assistant_tool_selection_tour", {
     {
       content: "Remove the Default tool",
       trigger: `${TOOLS} .o_tag:contains(${DEFAULT_TOOL}) .o_delete`,
+      run: "click",
+    },
+    {
+      content: "Ready for: Search tools",
+      trigger: `${TOOLS}:not(:has(.o_tag:contains(${DEFAULT_TOOL})))`,
+      isCheck: true,
     },
     {
       content: "Search tools",
       trigger: `${TOOLS} input`,
-      extra_trigger: `${TOOLS}:not(:has(.o_tag:contains(${DEFAULT_TOOL})))`,
-      run: "text sel_tour",
+      run: typeText("sel_tour"),
     },
     {
       content: "Always Include tools are not offered; add the optional tool",
@@ -74,9 +91,14 @@ registry.category("web_tour.tours").add("llm_assistant_tool_selection_tour", {
       },
     },
     {
+      content: "Ready for: Save",
+      trigger: `${TOOLS} .o_tag:contains(${OPTIONAL_TOOL})`,
+      isCheck: true,
+    },
+    {
       content: "Save",
       trigger: `.o_form_button_save`,
-      extra_trigger: `${TOOLS} .o_tag:contains(${OPTIONAL_TOOL})`,
+      run: "click",
     },
     {
       content: "Saved",

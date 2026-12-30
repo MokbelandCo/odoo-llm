@@ -1,11 +1,14 @@
 from odoo.tests import HttpCase, tagged
 
+from .common import patch_dummy_provider
+
 
 @tagged("post_install", "-at_install", "llm_thread")
 class TestChatSendAndAttachmentsTour(HttpCase):
     """MH-1836: Real browser regression tests for LLM text send, attachments, and SSE insertion."""
 
     def _setup_threads(self):
+        patch_dummy_provider(self)
         admin = self.env.ref("base.user_admin")
         env = self.env(user=admin)
         provider = env["llm.provider"].create(

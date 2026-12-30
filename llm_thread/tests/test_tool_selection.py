@@ -10,6 +10,9 @@ class ToolSelectionCase(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         services = cls.env["llm.provider"]._selection_service()
         if not services:
             raise cls.failureException("No LLM provider service is available")
