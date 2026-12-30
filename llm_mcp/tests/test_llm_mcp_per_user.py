@@ -169,6 +169,22 @@ class TestLLMMCPPerUser(TransactionCase):
                 }
             )
 
+    def _assert_unreadable(self, record, field_name):
+        """The value never reaches the user: refused, or masked by user_permissions."""
+        try:
+            value = record.read([field_name])[0][field_name]
+        except AccessError:
+            return
+        self.assertFalse(value)
+
+    def _assert_not_exported(self, record, field_name):
+        """Same as ``_assert_unreadable`` for an export."""
+        try:
+            rows = record.export_data([field_name])["datas"]
+        except AccessError:
+            return
+        self.assertFalse([value for row in rows for value in row if value])
+
     def test_shared_secret_fields_hidden_from_users(self):
         server = self.env["llm.mcp.server"].create(
             {
@@ -180,8 +196,7 @@ class TestLLMMCPPerUser(TransactionCase):
             }
         )
         as_user = server.with_user(self.user_a)
-        with self.assertRaises(AccessError):
-            as_user.read(["bearer_token"])
+        self._assert_unreadable(as_user, "bearer_token")
         self.assertNotIn("bearer_token", as_user.fields_get())
         self.assertFalse(hasattr(type(server), "get_http_access_token"))
 
@@ -200,11 +215,13 @@ class TestLLMMCPPerUser(TransactionCase):
         self.assertNotIn("rt-mgmt_a", refresh_enc)
         for user in (self.user_a, self.admin):
             as_user = cred.with_user(user)
-            with self.assertRaises(AccessError):
-                as_user.read(["access_token_enc"])
+            self._assert_unreadable(as_user, "access_token_enc")
             self.assertNotIn("access_token_enc", as_user.fields_get())
-            with self.assertRaises(AccessError if user == self.admin else UserError):
-                as_user.export_data(["refresh_token_enc"])
+            if user == self.user_a:
+                with self.assertRaises(UserError):
+                    as_user.export_data(["refresh_token_enc"])
+            else:
+                self._assert_not_exported(as_user, "refresh_token_enc")
         status = cred.with_user(self.admin).read(["state", "user_id", "token_expiry"])
         self.assertEqual(status[0]["state"], "connected")
 

@@ -34,6 +34,7 @@ class TestLLMMCPRefreshIsolation(TransactionCase):
         super().setUp()
         self._committed_user_ids = []
         self._committed_server_ids = []
+        self._committed_group_ids = []
         self.addCleanup(self._cleanup_committed)
 
         self.remote = FakeMCPRemote()
@@ -48,6 +49,7 @@ class TestLLMMCPRefreshIsolation(TransactionCase):
         with self.env.registry.cursor() as cr:
             env = Environment(cr, SUPERUSER_ID, {})
             group_user = env.ref("base.group_user")
+            groups_before = env["res.groups"].search([])
             user_a = env["res.users"].create(
                 {
                     "name": "MH1800 Isolation A",
@@ -83,6 +85,8 @@ class TestLLMMCPRefreshIsolation(TransactionCase):
             self.server_id = server.id
             self._committed_user_ids = [user_a.id, user_b.id]
             self._committed_server_ids = [server.id]
+            # user_permissions creates one profile group per user.
+            self._committed_group_ids = (env["res.groups"].search([]) - groups_before).ids
             cr.commit()
 
         self.addCleanup(MCPHttpClient.discard, self.server_id)
@@ -117,6 +121,7 @@ class TestLLMMCPRefreshIsolation(TransactionCase):
                     users.unlink()
                 if partners.exists():
                     partners.exists().unlink()
+            env["res.groups"].browse(self._committed_group_ids).exists().unlink()
             cr.commit()
 
     def _seed_grant(self, user_id, identity, *, expired=False):
