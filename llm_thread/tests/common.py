@@ -13,11 +13,12 @@ def _dummy_chat(self, messages, model=None, stream=False, tools=None, prepend_me
     yield {"role": "assistant", "content": reply}
 
 
-def patch_dummy_provider(test):
+def patch_dummy_provider(test, cleanup=None):
     """Give the test a ``dummy`` provider service that answers without a network.
 
     ``llm_dummy`` provides the same service. It is a local testing module, so
-    most databases do not have it.
+    most databases do not have it. In ``setUpClass``, pass the class and its
+    ``addClassCleanup`` as ``cleanup``.
     """
     Provider = test.env["llm.provider"]
     if DUMMY_SERVICE in dict(Provider._get_available_services()):
@@ -35,4 +36,4 @@ def patch_dummy_provider(test):
     for name, method in methods.items():
         patcher = patch.object(provider_class, name, method, create=True)
         patcher.start()
-        test.addCleanup(patcher.stop)
+        (cleanup or test.addCleanup)(patcher.stop)

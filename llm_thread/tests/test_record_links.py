@@ -51,6 +51,10 @@ class TestRecordLinks(TransactionCase):
             cls.env, login="llm_record_link_other", groups="base.group_user"
         )
         cls.other_company = cls.env["res.company"].create({"name": "Other Co"})
+        # user_permissions gives new companies to users whose groups name no company.
+        (cls.user | cls.other_user).write(
+            {"company_ids": [(6, 0, cls.env.company.ids)]}
+        )
         cls.partner = cls.env["res.partner"].create({"name": "Linked Partner"})
 
     def setUp(self):
