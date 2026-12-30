@@ -14,6 +14,16 @@ class LLMToolCase(common.TransactionCase):
         super().setUpClass()
         cls.LLMTool = cls.env["llm.tool"]
 
+    def _share_cursor_with_access_checks(self):
+        """Let user_permissions see the uncommitted test users.
+
+        It reads a user's stores on a second cursor. Only the tests that need
+        it call this: the advisory lock test needs a real second connection.
+        """
+        self.registry.enter_test_mode(self.cr)
+        self.addCleanup(self.registry.leave_test_mode)
+        self.registry.clear_cache()
+
     def _create_test_tool(self, **kwargs):
         """Helper to create a test tool with default values"""
         values = {

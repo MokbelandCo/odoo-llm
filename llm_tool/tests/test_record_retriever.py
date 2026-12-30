@@ -405,6 +405,7 @@ class TestOdooRecordRetriever(LLMToolCase):
         )
 
     def test_restricted_company_and_field_access(self):
+        self._share_cursor_with_access_checks()
         token = self._token()
         other_company = self.env["res.company"].create({"name": "Other %s" % token})
         limited = self.env["res.users"].create(
@@ -436,13 +437,25 @@ class TestOdooRecordRetriever(LLMToolCase):
                 user=limited,
             ),
         )
-        with self.assertRaises(AccessError):
-            self._execute(
+        secret = "secret-%s" % token
+        check = self.env["res.users.identitycheck"].with_user(limited).sudo().create(
+            {"request": secret}
+        )
+        self.env.flush_all()
+        self.env.invalidate_all()
+        # Core refuses to read a forbidden field. user_permissions returns the
+        # row with that field masked.
+        try:
+            rows = self._execute(
                 user=limited,
                 model="res.users.identitycheck",
-                domain=[],
+                domain=[["id", "=", check.id]],
                 fields=["id", "request"],
             )
+        except AccessError:
+            rows = []
+        self.assertNotIn(secret, str(rows))
+        self.assertEqual(check.sudo().request, secret)
 
     def test_refresh_clears_stale_schema_without_a_second_tool(self):
         self.tool.write(

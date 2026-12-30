@@ -42,6 +42,7 @@ class TestLLMToolSyncCategory(LLMToolCase):
 
     def test_sync_new_decorated_tool_sets_default_general_and_visible_to_internal_user(self):
         """A newly SQL-synced function tool gets category='general' and is visible to internal users."""
+        self._share_cursor_with_access_checks()
         fn = self._make_decorated("mh1772_default_cat_tool", "Default category tool")
         values = self.LLMTool._extract_tool_values("res.partner", "mh1772_default_cat", fn)
         type(self.LLMTool)._tool_registry = {
@@ -70,6 +71,7 @@ class TestLLMToolSyncCategory(LLMToolCase):
 
     def test_sync_honors_explicit_technical_and_extension_category(self):
         """Explicit category='technical' and valid selection_add extension categories are persisted."""
+        self._share_cursor_with_access_checks()
         fn_tech = self._make_decorated(
             "mh1772_tech_tool", "Technical tool", category="technical"
         )
