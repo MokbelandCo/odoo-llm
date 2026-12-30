@@ -16,6 +16,9 @@ class TestAutoNameThread(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         cls.company = cls.env.company
         group_user = cls.env.ref("base.group_user")
         group_portal = cls.env.ref("base.group_portal")

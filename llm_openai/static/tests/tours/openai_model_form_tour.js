@@ -5,6 +5,15 @@ import { stepUtils } from "@web_tour/tour_service/tour_utils";
 
 const SECTION = ".o_group[name=openai_chat], div[name=openai_chat]";
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+function typeText(text) {
+  return (helpers) => (helpers.edit ? helpers.edit(text) : helpers.text(text));
+}
+
 registry.category("web_tour.tours").add("llm_openai_model_form_tour", {
   test: true,
   steps: () => [
@@ -14,9 +23,13 @@ registry.category("web_tour.tours").add("llm_openai_model_form_tour", {
       run() {},
     },
     {
+      content: "Ready for: Capability summary names the verified endpoints",
+      trigger: `.o_field_widget[name=openai_endpoint]`,
+      isCheck: true,
+    },
+    {
       content: "Capability summary names the verified endpoints",
       trigger: `.o_field_widget[name=openai_capability_summary]:contains(/v1/responses)`,
-      extra_trigger: `.o_field_widget[name=openai_endpoint]`,
       run() {},
     },
     {
@@ -34,7 +47,7 @@ registry.category("web_tour.tours").add("llm_openai_model_form_tour", {
     {
       content: "Set the output token limit",
       trigger: ".o_field_widget[name=openai_max_output_tokens] input",
-      run: "text 1500",
+      run: typeText("1500"),
     },
     ...stepUtils.saveForm(),
   ],

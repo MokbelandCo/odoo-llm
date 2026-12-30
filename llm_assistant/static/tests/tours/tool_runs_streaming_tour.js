@@ -10,13 +10,22 @@ const row = (id) => `${CHAT} .o_llm_tool_row[data-tool-call-id="${id}"]`;
 let observer;
 let earlySummary = false;
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+function typeText(text) {
+  return (helpers) => (helpers.edit ? helpers.edit(text) : helpers.text(text));
+}
+
 registry.category("web_tour.tours").add("llm_assistant_tool_runs_streaming_tour", {
   test: true,
   steps: () => [
     {
       content: "Type a request",
       trigger: `${CHAT} .o-mail-Composer-input`,
-      run: "text Look everything up",
+      run: typeText("Look everything up"),
     },
     {
       content: "Send it and watch for a summary during the stream",
@@ -42,20 +51,33 @@ registry.category("web_tour.tours").add("llm_assistant_tool_runs_streaming_tour"
       },
     },
     {
+      content: "Ready for: Between the rounds the finished rows stay visible; open one",
+      trigger: `${row("live_1")}[data-tool-status=completed]`,
+      isCheck: true,
+    },
+    {
       content: "Between the rounds the finished rows stay visible; open one",
       trigger: `${row("live_2")}[data-tool-status=error] .o_llm_tool_row_toggle`,
-      extra_trigger: `${row("live_1")}[data-tool-status=completed]`,
+      run: "click",
+    },
+    {
+      content: "Ready for: The second round is added below",
+      trigger: `${row("live_2")} .o_llm_tool_row_details`,
+      isCheck: true,
     },
     {
       content: "The second round is added below",
       trigger: `${row("live_3")}[data-tool-status=completed]`,
-      extra_trigger: `${row("live_2")} .o_llm_tool_row_details`,
+      isCheck: true,
+    },
+    {
+      content: "Ready for: The finished turn collapses both rounds into one summary",
+      trigger: `${CHAT} .o-mail-Message:contains(${REPLY})`,
       isCheck: true,
     },
     {
       content: "The finished turn collapses both rounds into one summary",
       trigger: `${SUMMARY}[aria-expanded=false]:contains(3 tools ran · 2 successful · 1 failed)`,
-      extra_trigger: `${CHAT} .o-mail-Message:contains(${REPLY})`,
       run(actions) {
         observer.disconnect();
         if (earlySummary) {

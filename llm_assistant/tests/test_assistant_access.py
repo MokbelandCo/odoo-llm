@@ -8,6 +8,9 @@ class TestAssistantAccess(TransactionCase):
 
     def setUp(self):
         super().setUp()
+        if not self.registry.in_test_mode():
+            self.registry.enter_test_mode(self.cr)
+            self.addCleanup(self.registry.leave_test_mode)
         self.prompt = self.env["llm.prompt"].create(
             {
                 "name": "Popup Access Test Prompt",
