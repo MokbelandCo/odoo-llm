@@ -42,15 +42,28 @@ function assertBreadcrumbs(expected) {
   }
 }
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+function typeText(text) {
+  return (helpers) => (helpers.edit ? helpers.edit(text) : helpers.text(text));
+}
+
 registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
   test: true,
   url: "/web#action=llm_thread.action_llm_chat",
   steps: () => [
     // Full-screen chat: restored history renders the inline and fallback links.
     {
+      content: "Ready for: Inline record link rendered from history",
+      trigger: `${CHAT} ${INLINE_LINK}`,
+      isCheck: true,
+    },
+    {
       content: "Inline record link rendered from history",
       trigger: `${CHAT} .o-llm-thread-active[title="${THREAD_NAME}"]`,
-      extra_trigger: `${CHAT} ${INLINE_LINK}`,
       run() {
         window.__llmRecordLinkTour = true;
       },
@@ -58,6 +71,7 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
     {
       content: "Expand the finished tool run",
       trigger: `${CHAT} ${TOOL_RUN}`,
+      run: "click",
     },
     {
       content: "Fallback link rendered on the tool result",
@@ -72,11 +86,12 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
     {
       content: "Type a composer draft",
       trigger: `${CHAT} .o-mail-Composer-input`,
-      run: `text ${DRAFT}`,
+      run: typeText(DRAFT),
     },
     {
       content: "Click the inline record link",
       trigger: `${CHAT} ${INLINE_LINK}`,
+      run: "click",
     },
     {
       content: "Record form opens in the current action stack",
@@ -89,11 +104,16 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
     {
       content: "Go back to the chat through the breadcrumb",
       trigger: ".o_breadcrumb .breadcrumb-item a:contains(Chat)",
+      run: "click",
+    },
+    {
+      content: "Ready for: Same conversation and composer draft are restored",
+      trigger: `${CHAT} .o-mail-Composer-input`,
+      isCheck: true,
     },
     {
       content: "Same conversation and composer draft are restored",
       trigger: `${CHAT} .o-llm-thread-active[title="${THREAD_NAME}"]`,
-      extra_trigger: `${CHAT} .o-mail-Composer-input`,
       run() {
         assertNoReload();
         const input = document.querySelector(`${CHAT} .o-mail-Composer-input`);
@@ -107,10 +127,12 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
     {
       content: "Expand the finished tool run again",
       trigger: `${CHAT} ${TOOL_RUN}`,
+      run: "click",
     },
     {
       content: "Click the fallback link of the tool result",
       trigger: `${CHAT} ${FALLBACK_LINK}`,
+      run: "click",
     },
     {
       content: "Fallback link opens the same form",
@@ -147,6 +169,7 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
     {
       content: "Click the popup link while the form is invalid",
       trigger: `${POPUP} ${INLINE_LINK}`,
+      run: "click",
     },
     {
       content: "Navigation is blocked by the invalid form",
@@ -159,16 +182,21 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
     {
       content: "Fix the form with an unsaved change",
       trigger: ".o_form_view .o_field_widget[name=name] input",
-      run: `text ${PARTNER_NAME} Saved`,
+      run: typeText(`${PARTNER_NAME} Saved`),
     },
     {
       content: "Click the popup link with a valid dirty form",
       trigger: `${POPUP} ${INLINE_LINK}`,
+      run: "click",
+    },
+    {
+      content: "The saved form moved down to the breadcrumb",
+      trigger: `.o_breadcrumb .breadcrumb-item a:contains(${PARTNER_NAME} Saved)`,
+      isCheck: true,
     },
     {
       content: "Form was saved and the record opens on top; popup stays open",
       trigger: `.o_breadcrumb .active:contains(${PARTNER_NAME} Saved)`,
-      extra_trigger: POPUP,
       run() {
         assertNoReload();
         assertBreadcrumbs([
@@ -176,6 +204,9 @@ registry.category("web_tour.tours").add("llm_thread_record_links_tour", {
           `${PARTNER_NAME} Saved`,
           `${PARTNER_NAME} Saved`,
         ]);
+        if (!document.querySelector(POPUP)) {
+          throw new Error("The popup must stay open");
+        }
       },
     },
   ],

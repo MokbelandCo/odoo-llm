@@ -2,6 +2,12 @@
 
 import { registry } from "@web/core/registry";
 
+/**
+ * mh_web_tour replaces Odoo's tour engine: it types with `edit` instead of `text`,
+ * ignores `extra_trigger` and does not click on steps without `run`.
+ * The steps below work with both engines.
+ */
+
 const CHAT = ".o_LLMChatContainer";
 const POPUP = ".o-llm-ChatWindow";
 const SUMMARY = ".o_llm_tool_run_summary";
@@ -63,9 +69,13 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
   test: true,
   steps: () => [
     {
+      content: "Ready for: Finished runs of the history open collapsed",
+      trigger: `${CHAT} ${row("wait_2")} .o_llm_tool_approve_btn`,
+      isCheck: true,
+    },
+    {
       content: "Finished runs of the history open collapsed",
       trigger: `${CHAT} ${SUMMARY}:contains(${AUDIT})`,
-      extra_trigger: `${CHAT} ${row("wait_2")} .o_llm_tool_approve_btn`,
       run() {
         assertEqual(summaryTexts(CHAT), SETTLED, "summaries");
         assertEqual(shownRows(CHAT), ["wait_1", "wait_2"], "rows waiting for approval");
@@ -98,10 +108,12 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
     {
       content: "Expand the run while the thread is at the bottom",
       trigger: `${CHAT} ${SUMMARY}:contains(${AUDIT})`,
-      run(actions) {
+      run() {
         activeThread().scrollTop = "bottom";
-        summaryTop = all(CHAT, SUMMARY)[0].getBoundingClientRect().top;
-        actions.click();
+        const [summary] = all(CHAT, SUMMARY);
+        summaryTop = summary.getBoundingClientRect().top;
+        // The click helper of mh_web_tour is asynchronous: the thread could scroll first.
+        summary.click();
       },
     },
     {
@@ -122,16 +134,26 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
         assert(Math.abs(lefts[0] - lefts[1]) < 1, "rows of all rounds share one indent");
       },
     },
-    { content: "Expand a failed child", trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_toggle` },
+    { content: "Expand a failed child", trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_toggle`, run: "click" },
+    {
+      content: "Ready for: Expand a child of the second round",
+      trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_details:contains(Synthetic failure of run_2)`,
+      isCheck: true,
+    },
     {
       content: "Expand a child of the second round",
       trigger: `${CHAT} ${row("run_6")} .o_llm_tool_row_toggle`,
-      extra_trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_details:contains(Synthetic failure of run_2)`,
+      run: "click",
+    },
+    {
+      content: "Ready for: Collapse the run",
+      trigger: `${CHAT} ${row("run_6")} .o_llm_tool_row_details:contains(run_6)`,
+      isCheck: true,
     },
     {
       content: "Collapse the run",
       trigger: `${CHAT} ${SUMMARY}:contains(${AUDIT})`,
-      extra_trigger: `${CHAT} ${row("run_6")} .o_llm_tool_row_details:contains(run_6)`,
+      run: "click",
     },
     {
       content: "Only the summary is left; open it again",
@@ -142,14 +164,23 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
       },
     },
     {
+      content: "Ready for: Children kept their own state and collapse independently",
+      trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_details`,
+      isCheck: true,
+    },
+    {
       content: "Children kept their own state and collapse independently",
       trigger: `${CHAT} ${row("run_6")} .o_llm_tool_row_toggle[aria-expanded=true]`,
-      extra_trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_details`,
+      run: "click",
+    },
+    {
+      content: "Ready for: One child is closed, its sibling is not. The approval is now decided",
+      trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_details`,
+      isCheck: true,
     },
     {
       content: "One child is closed, its sibling is not. The approval is now decided",
       trigger: `${CHAT} ${row("run_6")} .o_llm_tool_row_toggle[aria-expanded=false]`,
-      extra_trigger: `${CHAT} ${row("run_2")} .o_llm_tool_row_details`,
       run() {
         services()["llm.store"].streamingThreads.add(activeThread().id);
         setStatus("wait_2", { status: "executing" });
@@ -178,18 +209,26 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
       run: () => services()["llm.store"].streamingThreads.delete(activeThread().id),
     },
     {
+      content: "Ready for: The last run collapsed; the user's expanded run did not",
+      trigger: `${CHAT} ${SUMMARY}[aria-expanded=true]:contains(${AUDIT})`,
+      isCheck: true,
+    },
+    {
       content: "The last run collapsed; the user's expanded run did not",
       trigger: `${CHAT} ${SUMMARY}[aria-expanded=false]:contains(${WAITING})`,
-      extra_trigger: `${CHAT} ${SUMMARY}[aria-expanded=true]:contains(${AUDIT})`,
       run() {
         assert(shownRows(CHAT).length === 8, "only the expanded run shows rows");
         setStatus("wait_2", { status: "awaiting_approval" });
       },
     },
     {
+      content: "Ready for: A reactivated call is exposed again, with its disclosure state",
+      trigger: `${CHAT} ${row("wait_2")} .o_llm_tool_row_details`,
+      isCheck: true,
+    },
+    {
       content: "A reactivated call is exposed again, with its disclosure state",
       trigger: `${CHAT} ${row("wait_2")} .o_llm_tool_approve_btn`,
-      extra_trigger: `${CHAT} ${row("wait_2")} .o_llm_tool_row_details`,
       run() {
         assertEqual(summaryTexts(CHAT), SETTLED, "no summary while approval is pending");
         setStatus("wait_2", { status: "declined" });
@@ -203,6 +242,7 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
     {
       content: "Open the popup",
       trigger: 'button.o-llm-open-in-popup-btn[aria-label="Open in popup"]',
+      run: "click",
     },
     {
       content: "The popup shows the same collapsed runs without overflow",
@@ -217,6 +257,7 @@ registry.category("web_tour.tours").add("llm_thread_tool_runs_tour", {
     {
       content: "Expand a child in the popup",
       trigger: `${POPUP} ${row("run_8")} .o_llm_tool_row_toggle`,
+      run: "click",
     },
     {
       content: "Expanded rows fit the popup",

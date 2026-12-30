@@ -20,6 +20,9 @@ class TestRecordLinks(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        if not cls.registry.in_test_mode():
+            cls.registry.enter_test_mode(cls.cr)
+            cls.addClassCleanup(cls.registry.leave_test_mode)
         services = cls.env["llm.provider"]._selection_service()
         cls.provider = cls.env["llm.provider"].create(
             {
