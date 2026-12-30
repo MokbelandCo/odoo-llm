@@ -1,6 +1,7 @@
 """Media capability contract and unsupported-attachment gating (MH-1329)."""
 
 import base64
+from unittest.mock import patch
 
 from odoo.tests.common import TransactionCase, tagged
 
@@ -23,11 +24,13 @@ class TestMediaCapabilities(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        services = cls.env["llm.provider"]._selection_service()
-        if not services:
-            raise cls.failureException("No LLM provider service is available")
+        # llm has no provider service of its own; those come from llm_openai and similar modules.
+        cls.startClassPatcher(patch.object(
+            type(cls.env["llm.provider"]), "_get_available_services",
+            lambda record: [("media_test", "Media Test")],
+        ))
         cls.provider = cls.env["llm.provider"].create(
-            {"name": "Media Caps Provider", "service": services[0][0]}
+            {"name": "Media Caps Provider", "service": "media_test"}
         )
         cls.chat_model = cls.env["llm.model"].create(
             {
