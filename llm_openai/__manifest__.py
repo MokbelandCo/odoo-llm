@@ -8,8 +8,8 @@
     "author": "Apexive Solutions LLC",
     "website": "https://github.com/apexive/odoo-llm",
     "category": "Technical",
-    "version": "17.0.1.16.0",  # Last updated: mh-1995
-    "depends": ["llm", "llm_tool", "llm_training"],
+    "version": "17.0.1.17.0",  # Last updated: commit 8b83a80be (2026-12-30)
+    "depends": ["llm", "llm_tool", "llm_training", "mh_web_tour"],
     "external_dependencies": {
         "python": ["openai"],
     },
