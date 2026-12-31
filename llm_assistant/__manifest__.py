@@ -26,7 +26,7 @@ Key Features:
 Use cases include creating specialized assistants for customer support, data analysis, training assistance, and more.
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.11.0",  # Last updated: mh-1995
+    "version": "17.0.1.12.0",  # Last updated: commit 8b83a80be (2026-12-30)
     "depends": [
         "base",
         "mail",
@@ -35,6 +35,7 @@ Use cases include creating specialized assistants for customer support, data ana
         "llm_thread",
         "llm_tool",
         "web_json_editor",
+        "mh_web_tour",
     ],
     "external_dependencies": {
         "python": ["jinja2", "pyyaml", "jsonschema"],
