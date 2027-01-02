@@ -5,6 +5,8 @@ from typing import Any, Union
 from odoo import api, models
 from odoo.exceptions import UserError
 
+from ..tool_result import ToolResultError, normalize_tool_result, type_name
+
 _logger = logging.getLogger(__name__)
 
 
@@ -97,17 +99,15 @@ class LLMToolModelMethodExecutor(models.Model):
 
         result = method_func(*actual_args, **actual_kwargs)
 
-        serialized_result = self._serialize_result(result)
-        return {
-            "result": serialized_result,
-            "message": f"Method '{method}' executed successfully.",
-        }
+        message = f"Method '{method}' executed successfully."
+        try:
+            serialized_result = self._serialize_result(result)
+        except ToolResultError:
+            serialized_result = {"omitted_type": type_name(result)}
+            message += " Its return value is not JSON data and is not included."
+        return {"result": serialized_result, "message": message}
 
     def _serialize_result(self, result: Any) -> Any:
         if isinstance(result, models.BaseModel):
             return {"recordset_model": result._name, "record_ids": result.ids}
-        try:
-            json.dumps(result)
-            return result
-        except (TypeError, OverflowError):
-            return repr(result)
+        return normalize_tool_result(result)

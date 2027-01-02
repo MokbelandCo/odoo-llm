@@ -85,6 +85,22 @@ def get_data(self, id: int) -> dict:
     pass
 ```
 
+## Return Values
+
+Return Python data, not JSON text. `llm.tool.execute()` converts it once for
+chat, background runs and MCP:
+
+```python
+@llm_tool(read_only_hint=True)
+def next_visit(self, patient_id: int) -> dict:
+    visit = self.env["my.visit"].search([("patient_id", "=", patient_id)], limit=1)
+    return {"date": visit.date or None}  # clients read "2027-01-02"
+```
+
+`date` and `datetime` become ISO 8601 text, and a tuple becomes a list. A
+recordset, `bytes`, `Decimal`, `set`, NaN or a key that is not text or an
+integer is an error, so convert it in the tool. See `tool_result.py`.
+
 ## Auto-Registration Details
 
 **When a function is decorated:**

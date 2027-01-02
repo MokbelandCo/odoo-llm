@@ -226,6 +226,51 @@ class TestLLMMCPPluginCoordinator(TransactionCase):
             self.assertEqual(resume2["state"], "resumed")
             self.assertEqual(exec_counter["count"], 1)
 
+    def test_02_resumed_tool_with_unusable_result_is_one_safe_error(self):
+        secret = "SYNTHETIC-SECRET-4111"
+        tool_call = {
+            "id": "call_unusable_1",
+            "type": "function",
+            "function": {
+                "name": self.mcp_tool.name,
+                "arguments": '{"article_id": 42}',
+            },
+        }
+        self._run_tool_call(self.thread, self.internal_user, tool_call)
+        req = self.ConnReq.sudo().search(
+            [("thread_id", "=", self.thread.id), ("state", "=", "pending")]
+        )
+        req.state = "authorizing"
+        values = self.Cred.sudo()._token_vals(
+            self.oauth_server,
+            self.internal_user,
+            {"access_token": "tok_valid_abc", "expires_in": 3600},
+        )
+        values.update(
+            server_id=self.oauth_server.id,
+            user_id=self.internal_user.id,
+            auth_kind="oauth",
+            state="connected",
+            tool_ids=[(6, 0, [self.mcp_tool.id])],
+        )
+        self.Cred.sudo().create(values)
+        calls = []
+
+        def mcp_execute(tool, **parameters):
+            calls.append(parameters)
+            return {"name": secret, "ratio": float("nan")}
+
+        with patch.object(type(self.mcp_tool), "mcp_execute", mcp_execute):
+            req._complete_from_oauth_callback("connected")
+        self.env.flush_all()
+        self.env.invalidate_all()
+        data = req.message_id.body_json
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data["status"], "error")
+        self.assertFalse(data.get("result"))
+        self.assertIn("outside Odoo may have completed", data["error"])
+        self.assertNotIn(secret, str(data))
+
     def test_03_denial_does_not_execute_and_prevents_reprompt_loop(self):
         tool_call = {
             "id": "call_deny_1",

@@ -3,6 +3,8 @@ import json
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
+from odoo.addons.llm_tool.tool_result import normalize_tool_result
+
 
 class LLMTool(models.Model):
     _inherit = "llm.tool"
@@ -101,7 +103,7 @@ class LLMTool(models.Model):
         """
         self.ensure_one()
         if self.implementation == "mcp":
-            return self.mcp_execute(**(parameters or {}))
+            return normalize_tool_result(self.mcp_execute(**(parameters or {})))
         return super().execute(parameters)
 
     def action_reset_input_schema(self):

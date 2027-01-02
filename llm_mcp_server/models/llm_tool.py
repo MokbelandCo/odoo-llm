@@ -1,9 +1,12 @@
+import json
 import logging
 
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from odoo import _, api, models
 from odoo.exceptions import UserError
+
+from odoo.addons.llm_tool.tool_result import ToolResultError, tool_error_text
 
 _logger = logging.getLogger(__name__)
 
@@ -68,19 +71,34 @@ class LLMTool(models.Model):
         if not tool or not config.with_context(**exec_ctx).is_tool_exposed(tool):
             raise UserError(_("Tool '%s' not found or inactive") % tool_name)
 
+        ran = False
         try:
-            # Execute the tool
-            result = tool.with_context(**exec_ctx).execute(tool_arguments)
+            # A failed call must not keep the changes its tool made before failing.
+            with self.env.cr.savepoint():
+                result = tool.with_context(**exec_ctx).execute(tool_arguments)
+                ran = True
 
             # Return MCP CallToolResult
-            content = [
-                TextContent(type="text", text=str(result) if result is not None else "")
-            ]
+            content = [TextContent(type="text", text=self._mcp_result_text(result))]
             return CallToolResult(content=content, isError=False)
         except Exception as e:
-            _logger.exception(f"Error executing tool {tool_name}")
-            # Return error result
-            error_content = [
-                TextContent(type="text", text=f"Tool execution failed: {str(e)}")
-            ]
-            return CallToolResult(content=error_content, isError=True)
+            text = f"Tool execution failed: {tool_error_text(e)}"
+            if isinstance(e, ToolResultError):
+                _logger.warning("Tool %s returned an unusable result: %s", tool_name, e)
+                ran = True
+            else:
+                _logger.exception(f"Error executing tool {tool_name}")
+            if ran and not tool.read_only_hint:
+                text = f"{text} {tool._unknown_outcome_text()}"
+            return CallToolResult(
+                content=[TextContent(type="text", text=text)], isError=True
+            )
+
+    @api.model
+    def _mcp_result_text(self, result):
+        """Text of a result: a string as it is, other data as JSON."""
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            return result
+        return json.dumps(result, ensure_ascii=False, allow_nan=False)
