@@ -6,6 +6,7 @@ from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
 
 from odoo.addons.llm_thread.markdown_render import StreamThrottle
+from odoo.addons.llm_tool.tool_result import tool_error_text
 
 _logger = logging.getLogger(__name__)
 
@@ -607,13 +608,14 @@ class LLMThread(models.Model):
             return result_msg
 
         except Exception as e:
-            _logger.error(f"Error executing tool call: {e}")
+            error_text = tool_error_text(e)
+            _logger.error("Error executing tool call: %s", error_text)
 
             # Create error tool message using the new method
             try:
                 error_msg = self.env["mail.message"].create_tool_error_message(
                     tool_call,
-                    str(e),
+                    error_text,
                     thread_model=self,
                 )
                 yield {
@@ -622,11 +624,11 @@ class LLMThread(models.Model):
                 }
                 return error_msg
             except Exception as e2:
-                _logger.error(f"Failed to create error message: {e2}")
+                _logger.error("Failed to create error message: %s", tool_error_text(e2))
                 # Yield error event so frontend knows something went wrong
                 yield {
                     "type": "error",
-                    "error": f"Tool execution failed: {e!s}",
+                    "error": f"Tool execution failed: {error_text}",
                 }
                 # Re-raise the original exception - don't silently return None
                 raise e from e2

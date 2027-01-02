@@ -26,7 +26,7 @@ Key Features:
 Use cases include creating specialized assistants for customer support, data analysis, training assistance, and more.
     """,
     "category": "Productivity, Discuss",
-    "version": "17.0.1.12.0",  # Last updated: commit 8b83a80be (2026-12-30)
+    "version": "17.0.1.13.0",  # Last updated: commit b1c35a3ed (2027-01-02)
     "depends": [
         "base",
         "mail",

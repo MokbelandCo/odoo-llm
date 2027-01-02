@@ -1,8 +1,16 @@
+import copy
 import json
 import logging
 
 from odoo import api, models
 from odoo.exceptions import UserError
+
+from ..tool_result import (
+    ToolResultError,
+    normalize_tool_result,
+    tool_error_text,
+    type_name,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -135,23 +143,34 @@ class MailMessage(models.Model):
             },
         }
 
-        # Update status to executing
+        # Keys left by an earlier attempt do not describe this one.
+        for key in ("result", "error", "execution_state"):
+            tool_data.pop(key, None)
         tool_data["status"] = "executing"
+        # A failure is stored from this copy, which never holds the result.
+        failure_data = copy.deepcopy(tool_data)
         self.write({"body_json": tool_data})
         yield {"type": "message_update", "message": self.to_store_format()}
 
-        # Execute tool and update message
+        ran = False
+        storing = False
         try:
             with self.env.cr.savepoint():
                 result = self._execute_tool_with_context(name, args, thread_model)
                 if result is None:
                     raise UserError(f"No result returned from tool '{name}'")
+                ran = True
+                self.env.flush_all()
+                storing = True
 
-                # Update tool data with result
                 tool_data["status"] = "completed"
                 tool_data["result"] = result
-                tool_data = self._postprocess_tool_data(tool_data, thread_model)
+                tool_data = normalize_tool_result(
+                    self._postprocess_tool_data(tool_data, thread_model)
+                )
                 self.write({"body_json": tool_data})
+                # PostgreSQL checks the JSON here, before success is announced.
+                self.env.flush_all()
 
                 # Emit tool_succeeded event
                 yield {
@@ -166,26 +185,44 @@ class MailMessage(models.Model):
                 }
 
         except Exception as e:
-            _logger.error(f"Error executing tool {name}: {e}")
-            # Update tool data with error
-            tool_data["status"] = "error"
-            tool_data["error"] = str(e)
-            self.write({"body_json": tool_data})
+            if storing and not isinstance(e, ToolResultError):
+                # The text of this error can quote the result.
+                error = f"The tool result could not be stored ({type_name(e)})."
+            else:
+                error = tool_error_text(e)
+            if (ran or isinstance(e, ToolResultError)) and not self._is_read_only_tool(
+                name, thread_model
+            ):
+                failure_data["execution_state"] = "unknown_execution"
+                error = f"{error} {self.env['llm.tool']._unknown_outcome_text()}"
+            _logger.error("Error executing tool %s: %s", name, error)
+            failure_data.update(status="error", error=error)
+            self.write({"body_json": failure_data})
 
             # Emit tool_failed event
             yield {
                 "type": "tool_failed",
                 "tool_data": {
-                    "tool_call_id": tool_data.get("tool_call_id"),
+                    "tool_call_id": failure_data.get("tool_call_id"),
                     "tool_name": name,
                     "arguments": self._parse_tool_arguments(args) if args else {},
                     "status": "error",
-                    "error": str(e),
+                    "error": error,
                 },
             }
 
         yield {"type": "message_update", "message": self.to_store_format()}
         return self
+
+    def _is_read_only_tool(self, tool_name, thread_model=None):
+        if not thread_model and self.model and self.res_id:
+            thread_model = self.env[self.model].browse(self.res_id)
+        if not thread_model or not hasattr(thread_model, "tool_ids"):
+            return False
+        tool = self._get_thread_tools(thread_model).filtered(
+            lambda t: t.name == tool_name
+        )[:1]
+        return bool(tool.read_only_hint)
 
     def _postprocess_tool_data(self, tool_data, thread_model=None):
         """Hook to enrich a completed tool message before it is stored.
@@ -195,7 +232,8 @@ class MailMessage(models.Model):
         (``llm_tool.record_reference``) found in the result.
 
         Returns:
-            dict: the tool data to persist in ``body_json``
+            dict: the tool data to persist in ``body_json``. It is checked as
+            JSON data again, and a failure here rolls the tool back.
         """
         return tool_data
 

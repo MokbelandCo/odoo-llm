@@ -1,3 +1,8 @@
+17.0.1.13.0 (2027-01-02)
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+* [FIX] The text of a database error is not copied into the tool message
+
 17.0.1.7.0 (2026-11-18)
 ~~~~~~~~~~~~~~~~~~~~~~~
 

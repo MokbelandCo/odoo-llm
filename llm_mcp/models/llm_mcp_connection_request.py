@@ -6,6 +6,8 @@ from datetime import timedelta
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
 
+from odoo.addons.llm_tool.tool_result import ToolResultError, tool_error_text
+
 from .llm_mcp_security import ACTOR_CONTEXT_KEY, sign_actor
 
 _logger = logging.getLogger(__name__)
@@ -436,7 +438,12 @@ class LLMMCPConnectionRequest(models.Model):
                     tool_result = tool_as_user.with_context(**actor_ctx).execute(args)
                 except Exception as exc:  # noqa: BLE001
                     tool_status = "error"
-                    tool_error = server._mcp_mask(str(exc))
+                    tool_error = server._mcp_mask(tool_error_text(exc))
+                    if (
+                        isinstance(exc, ToolResultError)
+                        and not req.tool_id.read_only_hint
+                    ):
+                        tool_error = f"{tool_error} {req.tool_id._unknown_outcome_text()}"
         else:
             tool_names = sorted(cred.tool_ids.filtered("active").mapped("name"))
             tool_result = {

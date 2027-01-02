@@ -1,3 +1,16 @@
+17.0.4.11.0 (2027-01-02)
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+* [FIX] A tool that returns a date no longer fails with "Object of type date is
+  not JSON serializable". ``llm.tool.execute()`` returns plain JSON data, with
+  dates as ISO 8601 text (``llm_tool/tool_result.py``)
+* [FIX] A result that is not JSON data is stored once as a safe error. The
+  rejected result is never written to the message
+* [ADD] ``execution_state: "unknown_execution"`` on the tool message when a
+  tool that is not read-only ran but its result was lost
+* [IMP] The model method executor returns ``{"omitted_type": ...}`` instead of
+  the ``repr`` of a return value that is not JSON data
+
 17.0.4.5.0 (2026-11-11)
 ~~~~~~~~~~~~~~~~~~~~~~~
 

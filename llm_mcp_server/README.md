@@ -179,6 +179,10 @@ Every Odoo user can connect their own AI client independently:
 4. For `tools/call`: Executes tool with user's permissions
 5. Response streamed back via HTTP streaming
 
+A `tools/call` result is one text item. It holds JSON, with dates as ISO 8601
+text, or the plain string when the tool returns a string. When a call fails,
+`isError` is true and the changes that the tool made in Odoo are rolled back.
+
 ## API Reference
 
 ### Initialize

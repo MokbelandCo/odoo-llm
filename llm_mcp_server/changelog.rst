@@ -1,3 +1,11 @@
+17.0.1.10.0 (2027-01-02)
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+* [IMP] Tool results are JSON text. They were the Python ``repr`` of the
+  result, for example ``{'done': True}`` instead of ``{"done": true}``. A string
+  result is still returned as it is, and no result is still empty text
+* [FIX] A failed tool call rolls back the changes that the tool made
+
 17.0.1.7.1 (2026-11-18)
 ~~~~~~~~~~~~~~~~~~~~~~~
 

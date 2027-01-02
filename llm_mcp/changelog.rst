@@ -1,3 +1,9 @@
+17.0.1.7.0 (2027-01-02)
+~~~~~~~~~~~~~~~~~~~~~~~
+
+* [FIX] A remote result that is not JSON data becomes a safe tool error, also
+  when the call resumes after the user connects
+
 17.0.1.2.0 (2026-12-05)
 ~~~~~~~~~~~~~~~~~~~~~~~
 

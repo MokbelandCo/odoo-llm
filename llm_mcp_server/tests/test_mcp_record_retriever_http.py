@@ -90,7 +90,7 @@ class TestMcpRecordRetrieverHttp(JsonHttpCase):
             rows = model.search_read(fields=fields_, **kwargs)
         else:
             rows = model.search(**kwargs).read()
-        return str(json.loads(json.dumps(rows, default=str)))
+        return json.dumps(json.loads(json.dumps(rows, default=str)), ensure_ascii=False)
 
     @mute_logger("odoo.addons.llm_mcp_server.mcp_json_dispatcher")
     def test_unauthenticated_call_is_rejected(self):

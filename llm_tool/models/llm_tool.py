@@ -7,6 +7,8 @@ from pydantic import create_model
 
 from odoo import _, api, fields, models
 
+from ..tool_result import normalize_tool_result
+
 _logger = logging.getLogger(__name__)
 
 
@@ -313,7 +315,10 @@ class LLMTool(models.Model):
         return schema
 
     def execute(self, parameters):
-        """Execute this tool with validated parameters"""
+        """Execute this tool with validated parameters.
+
+        Returns plain JSON data; see ``llm_tool.tool_result``.
+        """
         # Get the actual method to execute
         method = self._get_implementation_method()
 
@@ -322,7 +327,15 @@ class LLMTool(models.Model):
         validated = model(**parameters)
 
         # Execute the method
-        return method(**validated.model_dump())
+        return normalize_tool_result(method(**validated.model_dump()))
+
+    @api.model
+    def _unknown_outcome_text(self):
+        """Explain a tool that ran to its end but whose result was lost."""
+        return _(
+            "The tool had already run. Its changes in Odoo were rolled back, but an "
+            "action outside Odoo may have completed. Check before running it again."
+        )
 
     def _get_implementation_method(self):
         """Get the actual method for this tool's implementation"""
