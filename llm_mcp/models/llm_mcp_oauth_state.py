@@ -6,7 +6,7 @@ from hashlib import sha256
 from odoo import _, api, fields, models
 
 from .llm_mcp_security import decrypt_secret, encrypt_secret, hash_value
-from .llm_mcp_user_credential import TOKEN_VAULT_GROUP
+from .llm_mcp_token_vault_mixin import TOKEN_VAULT_GROUP
 
 SESSION_NONCES_KEY = "llm_mcp_oauth_nonces"
 STATE_TTL = timedelta(minutes=10)
@@ -24,6 +24,7 @@ class LLMMCPOAuthState(models.Model):
     """
 
     _name = "llm.mcp.oauth.state"
+    _inherit = "llm.mcp.token.vault.mixin"
     _description = "LLM MCP OAuth Authorization Request"
     _order = "id desc"
 

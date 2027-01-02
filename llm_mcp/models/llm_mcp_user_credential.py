@@ -14,10 +14,10 @@ from .llm_mcp_http_client import (
     revoke_oauth_token,
 )
 from .llm_mcp_security import decrypt_secret, encrypt_secret
+from .llm_mcp_token_vault_mixin import TOKEN_VAULT_GROUP
 
 _logger = logging.getLogger(__name__)
 
-TOKEN_VAULT_GROUP = "llm_mcp.group_llm_mcp_token_vault"
 # Refresh slightly before expiry so a token does not lapse mid-request.
 EXPIRY_SKEW = timedelta(seconds=30)
 # Refresh-token errors that mean the grant is gone and the user must reconnect.
@@ -36,6 +36,7 @@ class LLMMCPUserCredential(models.Model):
     """
 
     _name = "llm.mcp.user.credential"
+    _inherit = "llm.mcp.token.vault.mixin"
     _description = "LLM MCP Per-User Credential"
     _order = "server_id, user_id"
 

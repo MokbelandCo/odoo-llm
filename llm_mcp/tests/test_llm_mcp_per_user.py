@@ -202,6 +202,37 @@ class TestLLMMCPPerUser(TransactionCase):
 
     # -- encrypted storage ---------------------------------------------------
 
+    def test_token_fields_refused_without_a_record(self):
+        models = {
+            "llm.mcp.user.credential": ["access_token_enc", "refresh_token_enc"],
+            "llm.mcp.oauth.state": ["code_verifier_enc"],
+        }
+        for user in (self.user_a, self.admin):
+            for model_name, names in models.items():
+                model = self.env[model_name].with_user(user)
+                allowed = model.check_field_access_rights("read", None)
+                self.assertIn("user_id", allowed)
+                for name in names:
+                    self.assertNotIn(name, model.fields_get())
+                    self.assertNotIn(name, allowed)
+                    with self.assertRaises(AccessError):
+                        model.check_field_access_rights("read", [name])
+                    self.assertIn(name, model.sudo().check_field_access_rights("read", [name]))
+
+    def test_tokens_cannot_be_grouped(self):
+        cred = self.env["llm.mcp.user.credential"].create(
+            {
+                "server_id": self.server.id,
+                "user_id": self.user_a.id,
+                "auth_kind": "oauth",
+                "access_token_enc": "v1:cipher",
+            }
+        )
+        admin_model = cred.with_user(self.admin).browse()
+        with self.assertRaises(AccessError):
+            admin_model.read_group([], ["server_id"], ["access_token_enc"])
+        self.assertTrue(admin_model.read_group([], ["server_id"], ["server_id"]))
+
     def test_tokens_encrypted_and_unreadable_even_by_admin(self):
         cred = self._connect(self.user_a, "mgmt_a")
         self.env.flush_all()
